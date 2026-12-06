@@ -134,6 +134,10 @@ class MockLLM:
                             same = l2.split(" | ")[0]
                             break
                 imp = 2 if "রাশিফল" in title else min(9, 4 + outlets)
+                if "সিনেমা" in title:  # entertainment news that only the per-category top-up lets in
+                    cat, imp = "entertainment", 3
+                elif "কালবেলা" in title or "শিরোনাম" in title:
+                    imp = 2
                 out.append({"id": sid, "category": cat, "importance": imp, "same_as": same})
             return out
         out = []

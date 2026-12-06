@@ -176,8 +176,40 @@ def _recent(items, hours=48):
     return [i for i in items if (i["title"] or i["published"]) and (i["published"] is None or i["published"].timestamp() >= cutoff)]
 
 
+A_RE = re.compile(r"<a\s[^>]*href=[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
+HOMEPAGE = "homepage:"
+
+
+def has_bangla(s):
+    return any("\u0980" <= ch <= "\u09FF" for ch in s or "")
+
+
+def homepage_items(home):
+    """Fallback for sites with no feed: article links on the homepage (headline = link text)."""
+    page = net.get(home)
+    host = urllib.parse.urlsplit(home).netloc.replace("www.", "")
+    items, seen = [], set()
+    for href, inner in A_RE.findall(page or ""):
+        url = clean_url(urllib.parse.urljoin(home.rstrip("/") + "/", html.unescape(href.strip())))
+        parts = urllib.parse.urlsplit(url)
+        if parts.netloc.replace("www.", "") != host or url in seen:
+            continue
+        segs = [x for x in parts.path.split("/") if x]
+        if not (len(segs) >= 2 or any(re.search(r"\d{4,}", x) for x in segs) or any(len(x) >= 25 for x in segs)):
+            continue
+        title = strip_html(inner)
+        if len(title) < 12 or not has_bangla(title):
+            continue
+        seen.add(url)
+        items.append(dict(url=url, title=title, published=None, image="", image_caption="", keywords="",
+                          description=""))
+    return items[:150]
+
+
 def read_feed(url, depth=0):
     """Read one feed URL; follows a sitemap index one level down to its news/latest children."""
+    if url.startswith(HOMEPAGE):
+        return homepage_items(url[len(HOMEPAGE):])
     items, children = parse_feed(net.get(url))
     if children and depth == 0:
         newsy = [c for c in children if "news" in c[0].lower()]
@@ -198,11 +230,18 @@ def discover(source):
     root = f"{p.scheme}://{p.netloc}"
     candidates = []
 
-    robots = net.robots_text(root) or ""
+    notes = []
+    status, robots = net.fetch(root + "/robots.txt", check_robots=False)
+    if status != 200:
+        notes.append(f"robots.txt HTTP {status}")
+    robots = robots or ""
     sitemaps = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", robots)
     candidates += [s for s in sitemaps if "news" in s.lower()]
 
-    page = net.get(home + "/") or ""
+    status, page = net.fetch(home + "/")
+    if status != 200:
+        notes.append(f"homepage HTTP {status}")
+    page = page or ""
     for tag in RSS_LINK_RE.findall(page):
         m = HREF_RE.search(tag)
         if m:
@@ -211,7 +250,7 @@ def discover(source):
     candidates += [root + path for path in COMMON_PATHS]
     candidates += [s for s in sitemaps if "news" not in s.lower()]
 
-    found, notes, seen = [], [], set()
+    found, seen = [], set()
     for url in candidates:
         if url in seen:
             continue
@@ -222,4 +261,11 @@ def discover(source):
             notes.append(f"{url} ({len(items)} recent)")
             if len(found) >= 2:
                 break
+    if not found and page:
+        links = homepage_items(home + "/")
+        if len(links) >= 8:
+            found.append(HOMEPAGE + home + "/")
+            notes.append(f"no feed; using homepage links ({len(links)})")
+    if not found:
+        notes.append("nothing found")
     return found, notes

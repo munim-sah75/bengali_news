@@ -10,7 +10,9 @@ Usage:
 """
 import argparse
 import hashlib
+import html
 import json
+import urllib.parse
 import os
 import shutil
 import sys
@@ -21,6 +23,7 @@ from datetime import datetime, timezone
 from . import config, extract, feeds, llm, net, textsim
 
 STATE_VERSION = 1
+BRIEF_VERSION = 2  # bump to rewrite existing briefs in the new style
 CAT_NAMES = dict(config.CATEGORIES)
 BN_RANGE = ("ঀ", "৿")
 
@@ -56,10 +59,13 @@ def skip_url(url):
     return any(p in low for p in config.SKIP_URL_PATTERNS)
 
 
-def https(url):
+def https(url, base=None):
+    """Absolute https image URL, or "" if unusable. Relative paths are resolved against the article URL."""
     if not url:
         return ""
-    url = url.strip()
+    url = html.unescape(url.strip())
+    if base and not url.startswith(("http://", "https://", "//", "data:")):
+        url = urllib.parse.urljoin(base, url)
     if url.startswith("//"):
         return "https:" + url
     if url.startswith("http://"):
@@ -100,6 +106,12 @@ def load_state(args):
 def prune(state, now):
     cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
     arts = state["articles"]
+    seen = state.setdefault("seen", {})
+    for u, a in arts.items():
+        seen.setdefault(u, a.get("first_seen") or iso(now))
+    week = now.timestamp() - 7 * 86400
+    for u in [u for u, t in seen.items() if (parse_iso(t) or now).timestamp() < week]:
+        del seen[u]
     for u in [u for u, a in arts.items() if (parse_iso(a.get("published")) or now).timestamp() < cutoff]:
         del arts[u]
     for cid in list(state["clusters"]):
@@ -123,9 +135,11 @@ def collect(sources, state, now, report):
         info = dict(state["feeds"].get(src["id"], {}))
         urls = src.get("feeds") or info.get("urls") or []
         checked = parse_iso(info.get("checked_at"))
-        stale = checked is None or (now - checked).total_seconds() > 86400 or info.get("empty_runs", 0) >= 3
+        age = (now - checked).total_seconds() if checked else 10 ** 9
+        # look again daily; sites with nothing found are retried every 6 hours, failing feeds after 3 empty runs
+        stale = age > 86400 or (not urls and age > 6 * 3600) or (urls and info.get("empty_runs", 0) >= 3)
         notes = []
-        if not src.get("feeds") and (not urls or stale):
+        if not src.get("feeds") and stale:
             urls, notes = feeds.discover(src)
             info = {"urls": urls, "checked_at": iso(now), "empty_runs": 0}
         if src.get("feeds"):
@@ -134,10 +148,17 @@ def collect(sources, state, now, report):
         for u in urls:
             items += feeds.read_feed(u)
         # keep recent, unique, newsy items
+        home_path = urllib.parse.urlsplit(src["homepage"]).path.rstrip("/")
         seen, keep = set(), []
         for it in items:
             if it["url"] in seen or skip_url(it["url"]):
                 continue
+            if home_path and not urllib.parse.urlsplit(it["url"]).path.startswith(home_path):
+                continue  # e.g. only /bengali on bbc.com
+            if it["title"] and not has_bangla(it["title"]):
+                continue  # English editions
+            if it["published"] is None and it["url"] in state.get("seen", {}) and it["url"] not in state["articles"]:
+                continue  # undated homepage link we already handled earlier
             seen.add(it["url"])
             pub = it["published"] or now
             if pub.timestamp() < cutoff or pub.timestamp() > now.timestamp() + 3600:
@@ -165,13 +186,13 @@ def collect(sources, state, now, report):
                 if a is None:
                     state["articles"][it["url"]] = {
                         "source": src["id"], "title": it["title"], "published": iso(it["published"]),
-                        "first_seen": iso(now), "image": https(it["image"]), "image_caption": it["image_caption"],
+                        "first_seen": iso(now), "image": https(it["image"], it["url"]), "image_caption": it["image_caption"],
                         "section": feeds.section_from_url(it["url"]), "cluster": None,
                     }
                     new_urls.append(it["url"])
                     added += 1
                 elif not a.get("image") and it["image"]:
-                    a["image"] = https(it["image"])
+                    a["image"] = https(it["image"], it["url"])
             report["sources"][src["id"]] = {"feeds": info.get("urls", []), "items": len(items), "new": added,
                                             "discovery": notes}
             print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
@@ -244,9 +265,12 @@ and EXISTING STORIES already in the app. For every NEW item return:
 - importance (1-10) for a general Bangladeshi reader:
   9-10 major national or world events affecting many people (major disasters, nationwide decisions, elections, wars);
   7-8 significant government or court decisions, big accidents with deaths, prices/economy changes people feel, national-team results;
-  5-6 notable but narrower news; 3-4 local or minor news;
-  1-2 NOT news for this app: opinion or columns, horoscope, recipes, lifestyle tips, quizzes, celebrity gossip,
-  sponsored content, photo galleries, "today in history", job circulars, prayer times.
+  5-6 notable news; 3-4 local or minor news;
+  1-2 NOT news for this app: opinion or columns, horoscope, recipes, lifestyle tips, quizzes, rumours or gossip
+  about private lives, sponsored content, photo galleries, "today in history", job circulars, prayer times.
+  Judge entertainment, sports, technology, education and health news fairly within their own field: a film or
+  drama release, a music or award event, a notable artist's news, a big league or tournament result, a new phone
+  or app launch, exam results or admission news are real news (usually 4-7), not gossip.
   "outlets" = how many different portals covered it. More outlets usually means more important.
 - same_as: the id (Nxx or Exx) of another item about the SAME specific event (same accident, same match,
   same announcement), otherwise "". Same topic is not enough; it must be the same event.
@@ -349,7 +373,7 @@ def apply_merges(state, merges):
 BRIEF_SYSTEM = """You write short news briefs in standard Bangla (প্রমিত বাংলা) for a Bangladeshi news app.
 Each STORY has excerpts from one to three news portals reporting the same event. For each story return:
 - headline: a clear, neutral Bangla headline of at most 12 words, in your own words.
-- summary: 2 to 4 sentences, at most 80 words in total, in your own words. Say what happened, who, where, when,
+- summary: 3 to 6 sentences, about 60 to 100 words in total (never more than 100), in your own words. Say what happened, who, where, when,
   and the key number or consequence. Use ONLY facts stated in the excerpts; never add facts. If the portals give
   different figures, mention that or attribute the figure to its source. Neutral tone: no opinion, no clickbait,
   no emojis, no exclamation marks. Do not copy sentences from the excerpts. End sentences with "।".
@@ -387,14 +411,30 @@ def write_briefs(state, ai, sources_by_id, now):
 
     def eligible(c):
         imp = c.get("importance")
-        if imp is None or c.get("brief") or c.get("brief_failed", 0) >= 2:
+        old = c.get("brief") and c["brief"].get("v") != BRIEF_VERSION
+        if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
             return False
         cov = coverage(state, c)
         return imp >= config.MIN_IMPORTANCE or (cov >= config.WIDE_COVERAGE and imp >= config.MIN_IMPORTANCE_IF_WIDELY_COVERED)
 
-    todo = [cid for cid, c in clusters.items() if eligible(c)]
-    todo.sort(key=lambda cid: clusters[cid]["importance"] * 2 + coverage(state, clusters[cid]), reverse=True)
-    todo = todo[:config.MAX_SUMMARIES_PER_RUN]
+    def rank(cid):
+        return clusters[cid]["importance"] * 2 + coverage(state, clusters[cid])
+
+    main = sorted((cid for cid, c in clusters.items() if eligible(c)), key=rank, reverse=True)
+    # make sure every category tab has stories: top up thin categories with their best remaining news
+    have = Counter(c.get("category") for c in clusters.values() if c.get("brief"))
+    picked = set(main)
+    extra = []
+    for cat in config.CATEGORY_IDS:
+        need = config.CATEGORY_MIN - have[cat]
+        if need <= 0:
+            continue
+        pool = [cid for cid, c in clusters.items()
+                if c.get("category") == cat and cid not in picked and not c.get("brief")
+                and (c.get("importance") or 0) >= 3 and c.get("brief_failed", 0) < 2]
+        pool.sort(key=rank, reverse=True)
+        extra += pool[:need]
+    todo = (extra[:config.MAX_SUMMARIES_PER_RUN // 3] + main)[:config.MAX_SUMMARIES_PER_RUN]
     if not todo:
         print("  no new stories need a brief")
         return
@@ -402,8 +442,9 @@ def write_briefs(state, ai, sources_by_id, now):
     picks = {cid: build_excerpts(state, cid, sources_by_id) for cid in todo}
     pages = fetch_pages([u for us in picks.values() for u in us])
     for u, ex in pages.items():
+        arts[u]["img_tried"] = True
         if ex["image"] and not arts[u].get("image"):
-            arts[u]["image"] = https(ex["image"])
+            arts[u]["image"] = https(ex["image"], u)
 
     schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
         "id": {"type": "STRING"}, "headline": {"type": "STRING"}, "summary": {"type": "STRING"},
@@ -452,7 +493,7 @@ def write_briefs(state, ai, sources_by_id, now):
                 headline = titles_of(state, c, 1)[0]
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
-            c["brief"] = {"headline": headline[:120], "summary": summary}
+            c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION}
             c["summarized_at"] = iso(now)
             c["summarized_coverage"] = coverage(state, c)
             done += 1
@@ -465,10 +506,31 @@ def write_briefs(state, ai, sources_by_id, now):
 def clean_summary(s):
     s = " ".join((s or "").split())
     parts = [p.strip() for p in s.replace("!", "।").split("।") if p.strip()]
-    s = "। ".join(parts[:4])
+    s = "। ".join(parts[:6])
     if s and not s.endswith(("।", "?")):
         s += "।"
-    return s[:700]
+    return s[:1200]
+
+
+def backfill_images(state, limit=40):
+    """Briefs without a photo: look at the other outlets' pages for one (a few per run)."""
+    arts, jobs = state["articles"], []
+    for c in state["clusters"].values():
+        if not c.get("brief") or any(arts[u].get("image") for u in c["articles"]):
+            continue
+        untried = [u for u in c["articles"] if not arts[u].get("img_tried")]
+        jobs += untried[:2]
+    jobs = jobs[:limit]
+    if not jobs:
+        return
+    found = 0
+    for u, ex in fetch_pages(jobs).items():
+        arts[u]["img_tried"] = True
+        img = https(ex["image"], u)
+        if img:
+            arts[u]["image"] = img
+            found += 1
+    print(f"  looked for missing photos on {len(jobs)} pages, found {found}")
 
 
 # ---------------------------------------------------------------- 5. output
@@ -561,6 +623,7 @@ def main():
     run_editor(state, ai)
     print("4) AI briefs")
     write_briefs(state, ai, sources_by_id, now)
+    backfill_images(state)
     print("5) Writing output")
     out = build_output(state, sources_by_id, now)
 

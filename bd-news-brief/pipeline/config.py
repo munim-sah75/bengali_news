@@ -36,16 +36,18 @@ FIRST_RUN_HOURS = _int("FIRST_RUN_HOURS", 12)
 MAX_ITEMS_PER_SOURCE = _int("MAX_ITEMS_PER_SOURCE", 80)
 
 # Story selection.
-MIN_IMPORTANCE = _int("MIN_IMPORTANCE", 5)          # 1-10, set by the AI editor
+MIN_IMPORTANCE = _int("MIN_IMPORTANCE", 4)          # 1-10, set by the AI editor
 MIN_IMPORTANCE_IF_WIDELY_COVERED = _int("MIN_IMPORTANCE_IF_WIDELY_COVERED", 3)
 WIDE_COVERAGE = _int("WIDE_COVERAGE", 3)            # this many outlets = widely covered
+# Every category tab gets at least this many stories (if there is news with importance >= 3).
+CATEGORY_MIN = _int("CATEGORY_MIN", 8)
 
 # AI cost controls (per run).
-MAX_LLM_CALLS_PER_RUN = _int("MAX_LLM_CALLS_PER_RUN", 14)
-MAX_EDITOR_ITEMS_PER_RUN = _int("MAX_EDITOR_ITEMS_PER_RUN", 320)
-EDITOR_BATCH = _int("EDITOR_BATCH", 80)
-MAX_SUMMARIES_PER_RUN = _int("MAX_SUMMARIES_PER_RUN", 36)
-SUMMARY_BATCH = _int("SUMMARY_BATCH", 6)
+MAX_LLM_CALLS_PER_RUN = _int("MAX_LLM_CALLS_PER_RUN", 24)
+MAX_EDITOR_ITEMS_PER_RUN = _int("MAX_EDITOR_ITEMS_PER_RUN", 500)
+EDITOR_BATCH = _int("EDITOR_BATCH", 100)
+MAX_SUMMARIES_PER_RUN = _int("MAX_SUMMARIES_PER_RUN", 72)
+SUMMARY_BATCH = _int("SUMMARY_BATCH", 8)
 SOURCES_PER_STORY = _int("SOURCES_PER_STORY", 3)
 EXCERPT_CHARS = _int("EXCERPT_CHARS", 1500)
 
