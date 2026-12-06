@@ -32,12 +32,24 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-          cache: pip
 
-      - run: pip install -r requirements.txt
+      - name: Find project folder
+        run: |
+          f=$(find . -name requirements.txt -not -path "./.git/*" | head -1)
+          if [ -z "$f" ]; then
+            echo "::error::requirements.txt not found. Upload the project files (pipeline, config, web, requirements.txt) to the repo."
+            exit 1
+          fi
+          echo "APP_DIR=$(dirname "$f")" >> "$GITHUB_ENV"
+          echo "Project folder: $(dirname "$f")"
+
+      - name: Install
+        working-directory: ${{ env.APP_DIR }}
+        run: pip install -r requirements.txt
 
       - name: Check sources
         if: ${{ inputs.discover_only }}
+        working-directory: ${{ env.APP_DIR }}
         run: python -m pipeline.run --discover
 
       - id: pages
@@ -46,6 +58,7 @@ jobs:
 
       - name: Collect news and write briefs
         if: ${{ !inputs.discover_only }}
+        working-directory: ${{ env.APP_DIR }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
@@ -56,7 +69,7 @@ jobs:
       - if: ${{ !inputs.discover_only }}
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: ${{ env.APP_DIR }}/site
 
       - id: deploy
         if: ${{ !inputs.discover_only }}
