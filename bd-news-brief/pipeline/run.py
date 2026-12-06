@@ -1,0 +1,585 @@
+"""One run of the news pipeline:
+
+  collect new articles -> group same-event headlines -> AI editor picks what matters
+  -> AI writes Bangla briefs -> write news.json (+ state.json for the next run)
+
+Usage:
+  python -m pipeline.run --out site                 # normal run (needs GEMINI_API_KEY)
+  python -m pipeline.run --discover                 # only check which sources work
+  python -m pipeline.run --out site --mock          # offline test with fake AI
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+from . import config, extract, feeds, llm, net, textsim
+
+STATE_VERSION = 1
+CAT_NAMES = dict(config.CATEGORIES)
+BN_RANGE = ("ঀ", "৿")
+
+
+# ---------------------------------------------------------------- helpers
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def iso(d):
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if d else None
+
+
+def parse_iso(s):
+    return feeds.parse_date(s) if s else None
+
+
+def short_id(text):
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def chunks(seq, n):
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+def has_bangla(s):
+    return any(BN_RANGE[0] <= ch <= BN_RANGE[1] for ch in s or "")
+
+
+def skip_url(url):
+    low = url.lower()
+    return any(p in low for p in config.SKIP_URL_PATTERNS)
+
+
+def https(url):
+    if not url:
+        return ""
+    url = url.strip()
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("http://"):
+        return "https://" + url[7:]
+    return url if url.startswith("https://") else ""
+
+
+# ---------------------------------------------------------------- state
+def empty_state():
+    return {"version": STATE_VERSION, "articles": {}, "clusters": {}, "feeds": {}, "runs": 0}
+
+
+def load_state(args):
+    if args.state_in:
+        if os.path.exists(args.state_in):
+            with open(args.state_in, encoding="utf-8") as f:
+                return json.load(f)
+        return empty_state()
+    url = os.environ.get("STATE_URL", "").strip()
+    if not url:
+        return empty_state()
+    status, text = net.fetch(url, check_robots=False)
+    if status == 200:
+        try:
+            st = json.loads(text)
+            if st.get("version") == STATE_VERSION:
+                return st
+        except ValueError:
+            pass
+        print("Previous state unreadable; starting fresh.")
+        return empty_state()
+    if status == 404:
+        print("No previous state found (first run).")
+        return empty_state()
+    sys.exit(f"Could not load previous state from {url} (HTTP {status}); stopping so good data is not replaced.")
+
+
+def prune(state, now):
+    cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
+    arts = state["articles"]
+    for u in [u for u, a in arts.items() if (parse_iso(a.get("published")) or now).timestamp() < cutoff]:
+        del arts[u]
+    for cid in list(state["clusters"]):
+        c = state["clusters"][cid]
+        c["articles"] = [u for u in c["articles"] if u in arts]
+        if not c["articles"]:
+            del state["clusters"][cid]
+
+
+def coverage(state, c):
+    return len({state["articles"][u]["source"] for u in c["articles"]})
+
+
+# ---------------------------------------------------------------- 1. collect
+def collect(sources, state, now, report):
+    first_run = not state["articles"]
+    window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
+    cutoff = now.timestamp() - window * 3600
+
+    def work(src):
+        info = dict(state["feeds"].get(src["id"], {}))
+        urls = src.get("feeds") or info.get("urls") or []
+        checked = parse_iso(info.get("checked_at"))
+        stale = checked is None or (now - checked).total_seconds() > 86400 or info.get("empty_runs", 0) >= 3
+        notes = []
+        if not src.get("feeds") and (not urls or stale):
+            urls, notes = feeds.discover(src)
+            info = {"urls": urls, "checked_at": iso(now), "empty_runs": 0}
+        if src.get("feeds"):
+            info["urls"] = list(src["feeds"])
+        items = []
+        for u in urls:
+            items += feeds.read_feed(u)
+        # keep recent, unique, newsy items
+        seen, keep = set(), []
+        for it in items:
+            if it["url"] in seen or skip_url(it["url"]):
+                continue
+            seen.add(it["url"])
+            pub = it["published"] or now
+            if pub.timestamp() < cutoff or pub.timestamp() > now.timestamp() + 3600:
+                continue
+            it["published"] = pub
+            keep.append(it)
+        keep.sort(key=lambda i: i["published"], reverse=True)
+        keep = keep[:config.MAX_ITEMS_PER_SOURCE]
+        # fill missing titles from the page (some sitemaps have no headline)
+        missing = [i for i in keep if not i["title"] and i["url"] not in state["articles"]][:25]
+        for it in missing:
+            ex = extract.extract(net.get(it["url"]))
+            it["title"], it["image"] = ex["title"], it["image"] or ex["image"]
+        keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
+        info["empty_runs"] = 0 if keep else info.get("empty_runs", 0) + 1
+        return src, info, keep, notes
+
+    new_urls = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for src, info, items, notes in pool.map(work, sources):
+            state["feeds"][src["id"]] = info
+            added = 0
+            for it in items:
+                a = state["articles"].get(it["url"])
+                if a is None:
+                    state["articles"][it["url"]] = {
+                        "source": src["id"], "title": it["title"], "published": iso(it["published"]),
+                        "first_seen": iso(now), "image": https(it["image"]), "image_caption": it["image_caption"],
+                        "section": feeds.section_from_url(it["url"]), "cluster": None,
+                    }
+                    new_urls.append(it["url"])
+                    added += 1
+                elif not a.get("image") and it["image"]:
+                    a["image"] = https(it["image"])
+            report["sources"][src["id"]] = {"feeds": info.get("urls", []), "items": len(items), "new": added,
+                                            "discovery": notes}
+            print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
+    return new_urls
+
+
+# ---------------------------------------------------------------- 2. group
+def group(state, new_urls):
+    arts, clusters = state["articles"], state["clusters"]
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    cents = {}
+    for cid, c in clusters.items():
+        cen = {}
+        for u in c["articles"]:
+            textsim.add_into(cen, idx.vec(arts[u]["title"]))
+        cents[cid] = textsim.normalized(cen)
+
+    def latest(c):
+        return max(parse_iso(arts[u]["published"]).timestamp() for u in c["articles"])
+
+    made = joined = 0
+    for u in sorted(new_urls, key=lambda u: arts[u]["published"]):
+        a = arts[u]
+        v = idx.vec(a["title"])
+        t = parse_iso(a["published"]).timestamp()
+        best, best_s = None, 0.0
+        for cid, cen in cents.items():
+            s = textsim.cosine(v, cen)
+            if s > best_s and abs(latest(clusters[cid]) - t) < 30 * 3600:
+                best, best_s = cid, s
+        if best is not None and best_s >= config.CLUSTER_THRESHOLD:
+            clusters[best]["articles"].append(u)
+            cen = {}
+            for m in clusters[best]["articles"]:
+                textsim.add_into(cen, idx.vec(arts[m]["title"]))
+            cents[best] = textsim.normalized(cen)
+            a["cluster"] = best
+            joined += 1
+        else:
+            cid = short_id(u)
+            clusters[cid] = {"articles": [u], "importance": None, "category": None, "scored_coverage": 0}
+            cents[cid] = v
+            a["cluster"] = cid
+            made += 1
+    print(f"  {made} new stories, {joined} articles joined existing stories")
+
+
+def titles_of(state, c, n=2):
+    out = []
+    for u in c["articles"]:
+        t = state["articles"][u]["title"].strip()
+        if t and t not in out:
+            out.append(t)
+        if len(out) >= n:
+            break
+    return out
+
+
+def main_section(state, c):
+    secs = Counter(state["articles"][u]["section"] for u in c["articles"] if state["articles"][u]["section"])
+    return secs.most_common(1)[0][0] if secs else ""
+
+
+# ---------------------------------------------------------------- 3. AI editor
+EDITOR_SYSTEM = """EDITOR
+You are the news editor of a Bangla news-brief app for general readers in Bangladesh.
+You receive NEW ITEMS: headline clusters collected from many Bangladeshi news portals in the last day,
+and EXISTING STORIES already in the app. For every NEW item return:
+- category: one of {cats}
+- importance (1-10) for a general Bangladeshi reader:
+  9-10 major national or world events affecting many people (major disasters, nationwide decisions, elections, wars);
+  7-8 significant government or court decisions, big accidents with deaths, prices/economy changes people feel, national-team results;
+  5-6 notable but narrower news; 3-4 local or minor news;
+  1-2 NOT news for this app: opinion or columns, horoscope, recipes, lifestyle tips, quizzes, celebrity gossip,
+  sponsored content, photo galleries, "today in history", job circulars, prayer times.
+  "outlets" = how many different portals covered it. More outlets usually means more important.
+- same_as: the id (Nxx or Exx) of another item about the SAME specific event (same accident, same match,
+  same announcement), otherwise "". Same topic is not enough; it must be the same event.
+Return one object per NEW item."""
+
+
+def run_editor(state, ai):
+    clusters = state["clusters"]
+    todo = [cid for cid, c in clusters.items()
+            if c.get("importance") is None or coverage(state, c) >= c.get("scored_coverage", 0) + 2]
+    todo.sort(key=lambda cid: (coverage(state, clusters[cid]),
+                               max(state["articles"][u]["published"] for u in clusters[cid]["articles"])),
+              reverse=True)
+    todo = todo[:config.MAX_EDITOR_ITEMS_PER_RUN]
+    if not todo:
+        return
+    existing = [cid for cid, c in clusters.items() if c.get("brief")]
+    existing.sort(key=lambda cid: clusters[cid].get("summarized_at", ""), reverse=True)
+    emap = {f"E{i}": cid for i, cid in enumerate(existing[:150], 1)}
+    elines = [f"{eid} | {clusters[cid]['brief']['headline']}" for eid, cid in emap.items()]
+
+    schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+        "id": {"type": "STRING"},
+        "category": {"type": "STRING", "enum": config.CATEGORY_IDS},
+        "importance": {"type": "INTEGER"},
+        "same_as": {"type": "STRING"},
+    }, "required": ["id", "category", "importance", "same_as"]}}
+    system = EDITOR_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
+
+    merges, scored = [], 0
+    for batch in chunks(todo, config.EDITOR_BATCH):
+        if not ai.available:
+            print("  (AI budget used up; remaining stories wait for the next run)")
+            break
+        nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
+        nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
+                  + " / ".join(titles_of(state, clusters[cid])) for nid, cid in nmap.items()]
+        prompt = ("EXISTING STORIES:\n" + ("\n".join(elines) or "(none)")
+                  + "\n\nNEW ITEMS:\n" + "\n".join(nlines))
+        result = ai.json(system, prompt, schema, temperature=0.1) or []
+        for r in result if isinstance(result, list) else []:
+            cid = nmap.get(str(r.get("id", "")).strip())
+            if not cid or cid not in clusters:
+                continue
+            c = clusters[cid]
+            cat = r.get("category")
+            c["category"] = cat if cat in CAT_NAMES else "others"
+            try:
+                c["importance"] = max(1, min(10, int(r.get("importance", 1))))
+            except (TypeError, ValueError):
+                c["importance"] = 1
+            c["scored_coverage"] = coverage(state, c)
+            scored += 1
+            same = str(r.get("same_as") or "").strip()
+            target = nmap.get(same) or emap.get(same)
+            if target and target != cid:
+                merges.append((cid, target))
+    merged = apply_merges(state, merges)
+    print(f"  editor scored {scored} stories, merged {merged} duplicates")
+
+
+def apply_merges(state, merges):
+    clusters, parent = state["clusters"], {}
+
+    def find(x):
+        while parent.get(x, x) != x:
+            x = parent[x]
+        return x
+
+    for a, b in merges:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            continue
+        # keep the one that already has a brief, else the bigger one
+        ca, cb = clusters.get(ra), clusters.get(rb)
+        if ca is None or cb is None:
+            continue
+        keep_b = bool(cb.get("brief")) or (not ca.get("brief") and len(cb["articles"]) >= len(ca["articles"]))
+        src, dst = (ra, rb) if keep_b else (rb, ra)
+        parent[src] = dst
+    n = 0
+    for src in list(parent):
+        dst = find(src)
+        if src == dst or src not in state["clusters"] or dst not in state["clusters"]:
+            continue
+        s, d = state["clusters"][src], state["clusters"][dst]
+        for u in s["articles"]:
+            if u not in d["articles"]:
+                d["articles"].append(u)
+                state["articles"][u]["cluster"] = dst
+        d["importance"] = max(d.get("importance") or 0, s.get("importance") or 0) or None
+        d["category"] = d.get("category") or s.get("category")
+        d["scored_coverage"] = coverage(state, d)
+        del state["clusters"][src]
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 4. AI briefs
+BRIEF_SYSTEM = """You write short news briefs in standard Bangla (প্রমিত বাংলা) for a Bangladeshi news app.
+Each STORY has excerpts from one to three news portals reporting the same event. For each story return:
+- headline: a clear, neutral Bangla headline of at most 12 words, in your own words.
+- summary: 2 to 4 sentences, at most 80 words in total, in your own words. Say what happened, who, where, when,
+  and the key number or consequence. Use ONLY facts stated in the excerpts; never add facts. If the portals give
+  different figures, mention that or attribute the figure to its source. Neutral tone: no opinion, no clickbait,
+  no emojis, no exclamation marks. Do not copy sentences from the excerpts. End sentences with "।".
+  If the excerpts are thin, write fewer sentences rather than guessing.
+- category: one of {cats}
+- skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery).
+Write everything in Bangla script (names of foreign people and places may stay as commonly written in Bangla news)."""
+
+
+def build_excerpts(state, cid, sources_by_id):
+    c = state["clusters"][cid]
+    arts = state["articles"]
+    picked, seen_src = [], set()
+    # earliest reporting first, one article per outlet
+    for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
+        s = arts[u]["source"]
+        if s in seen_src:
+            continue
+        seen_src.add(s)
+        picked.append(u)
+        if len(picked) >= config.SOURCES_PER_STORY:
+            break
+    return picked
+
+
+def fetch_pages(urls):
+    def one(u):
+        return u, extract.extract(net.get(u))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(pool.map(one, urls))
+
+
+def write_briefs(state, ai, sources_by_id, now):
+    clusters, arts = state["clusters"], state["articles"]
+
+    def eligible(c):
+        imp = c.get("importance")
+        if imp is None or c.get("brief") or c.get("brief_failed", 0) >= 2:
+            return False
+        cov = coverage(state, c)
+        return imp >= config.MIN_IMPORTANCE or (cov >= config.WIDE_COVERAGE and imp >= config.MIN_IMPORTANCE_IF_WIDELY_COVERED)
+
+    todo = [cid for cid, c in clusters.items() if eligible(c)]
+    todo.sort(key=lambda cid: clusters[cid]["importance"] * 2 + coverage(state, clusters[cid]), reverse=True)
+    todo = todo[:config.MAX_SUMMARIES_PER_RUN]
+    if not todo:
+        print("  no new stories need a brief")
+        return
+
+    picks = {cid: build_excerpts(state, cid, sources_by_id) for cid in todo}
+    pages = fetch_pages([u for us in picks.values() for u in us])
+    for u, ex in pages.items():
+        if ex["image"] and not arts[u].get("image"):
+            arts[u]["image"] = https(ex["image"])
+
+    schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+        "id": {"type": "STRING"}, "headline": {"type": "STRING"}, "summary": {"type": "STRING"},
+        "category": {"type": "STRING", "enum": config.CATEGORY_IDS}, "skip": {"type": "BOOLEAN"},
+    }, "required": ["id", "headline", "summary", "category", "skip"]}}
+    system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
+
+    done = 0
+    for batch in chunks(todo, config.SUMMARY_BATCH):
+        if not ai.available:
+            print("  (AI budget used up; remaining briefs wait for the next run)")
+            break
+        smap, blocks = {}, []
+        for i, cid in enumerate(batch, 1):
+            parts = []
+            for u in picks[cid]:
+                ex = pages.get(u) or {}
+                body = (ex.get("text") or ex.get("description") or "").strip()[:config.EXCERPT_CHARS]
+                parts.append(f"Outlet: {sources_by_id[arts[u]['source']]['name']}\n"
+                             f"Headline: {arts[u]['title']}\nText: {body or '(headline only)'}")
+            if not any("Text: (headline only)" not in p for p in parts) and len(parts) < 2:
+                clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
+                continue  # too little to summarise honestly; try again next run
+            sid = f"S{i}"
+            smap[sid] = cid
+            blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n" + "\n---\n".join(parts))
+        if not blocks:
+            continue
+        result = ai.json(system, "\n\n".join(blocks), schema, temperature=0.3) or []
+        got = set()
+        for r in result if isinstance(result, list) else []:
+            cid = smap.get(str(r.get("id", "")).strip())
+            if not cid or cid not in clusters:
+                continue
+            got.add(cid)
+            c = clusters[cid]
+            if r.get("skip"):
+                c["importance"] = 1
+                continue
+            summary = clean_summary(r.get("summary", ""))
+            headline = (r.get("headline") or "").strip().strip("।")
+            if not has_bangla(summary) or len(summary) < 40:
+                c["brief_failed"] = c.get("brief_failed", 0) + 1
+                continue
+            if not has_bangla(headline):
+                headline = titles_of(state, c, 1)[0]
+            if r.get("category") in CAT_NAMES:
+                c["category"] = r["category"]
+            c["brief"] = {"headline": headline[:120], "summary": summary}
+            c["summarized_at"] = iso(now)
+            c["summarized_coverage"] = coverage(state, c)
+            done += 1
+        for cid in smap.values():
+            if cid not in got:
+                clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
+    print(f"  wrote {done} new briefs")
+
+
+def clean_summary(s):
+    s = " ".join((s or "").split())
+    parts = [p.strip() for p in s.replace("!", "।").split("।") if p.strip()]
+    s = "। ".join(parts[:4])
+    if s and not s.endswith(("।", "?")):
+        s += "।"
+    return s[:700]
+
+
+# ---------------------------------------------------------------- 5. output
+def pick_image(state, c, sources_by_id):
+    arts = state["articles"]
+    ordered = sorted(c["articles"], key=lambda u: arts[u]["published"])
+    for u in ordered:
+        img = https(arts[u].get("image", ""))
+        if img:
+            src = sources_by_id.get(arts[u]["source"], {})
+            return u, {"url": img, "credit": f"ছবি: {src.get('name', arts[u]['source'])}",
+                       "source": src.get("name", ""), "caption": arts[u].get("image_caption", "")[:200]}
+    return (ordered[0] if ordered else None), None
+
+
+def build_output(state, sources_by_id, now):
+    arts, stories = state["articles"], []
+    for cid, c in state["clusters"].items():
+        if not c.get("brief"):
+            continue
+        primary, image = pick_image(state, c, sources_by_id)
+        times = sorted(parse_iso(arts[u]["published"]) for u in c["articles"])
+        srcs, seen = [], set()
+        for u in ([primary] if primary else []) + sorted(c["articles"], key=lambda u: arts[u]["published"]):
+            s = arts[u]["source"]
+            if s in seen:
+                continue
+            seen.add(s)
+            srcs.append({"name": sources_by_id.get(s, {}).get("name", s), "url": u, "title": arts[u]["title"]})
+        age_h = (now - times[-1]).total_seconds() / 3600
+        cov = len(seen)
+        score = round((c.get("importance") or 1) * 10 + min(cov, 8) * 4 - age_h * 1.5, 1)
+        cat = c.get("category") if c.get("category") in CAT_NAMES else "others"
+        stories.append({
+            "id": cid,
+            "headline": c["brief"]["headline"],
+            "summary": c["brief"]["summary"],
+            "category": cat,
+            "category_name": CAT_NAMES[cat],
+            "importance": c.get("importance"),
+            "coverage": cov,
+            "published_at": iso(times[0]),
+            "updated_at": iso(times[-1]),
+            "score": score,
+            "image": image,
+            "sources": srcs,
+        })
+    stories.sort(key=lambda s: s["score"], reverse=True)
+    return {
+        "version": 1,
+        "generated_at": iso(now),
+        "categories": [{"id": k, "name": v} for k, v in config.CATEGORIES],
+        "count": len(stories[:300]),
+        "stories": stories[:300],
+    }
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="site")
+    ap.add_argument("--state-in", help="read previous state from this file instead of STATE_URL")
+    ap.add_argument("--mock", action="store_true", help="use a fake AI (offline test)")
+    ap.add_argument("--discover", action="store_true", help="only report which feeds work for each source")
+    args = ap.parse_args()
+
+    sources = config.load_sources()
+    sources_by_id = {s["id"]: s for s in sources}
+
+    if args.discover:
+        for s in sources:
+            urls, notes = (s["feeds"], ["(set in sources.json)"]) if s.get("feeds") else feeds.discover(s)
+            print(f"{s['id']:<14} {'OK ' if urls else 'NONE'} {'; '.join(notes)}")
+        return
+
+    now = now_utc()
+    state = load_state(args)
+    state["runs"] = state.get("runs", 0) + 1
+    report = {"started": iso(now), "sources": {}}
+    ai = llm.MockLLM() if args.mock else llm.Gemini()
+    if not args.mock and not ai.key:
+        print("WARNING: GEMINI_API_KEY is not set; collecting only, no briefs this run.")
+
+    print("1) Collecting")
+    prune(state, now)
+    new_urls = collect(sources, state, now, report)
+    print("2) Grouping same-event headlines")
+    group(state, new_urls)
+    print("3) AI editor: importance, category, duplicates")
+    run_editor(state, ai)
+    print("4) AI briefs")
+    write_briefs(state, ai, sources_by_id, now)
+    print("5) Writing output")
+    out = build_output(state, sources_by_id, now)
+
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, "news.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    with open(os.path.join(args.out, "state.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+    report.update({"finished": iso(now_utc()), "stories": out["count"], "ai_calls": ai.calls,
+                   "ai_model": ai.used_model, "tokens_in": ai.tokens_in, "tokens_out": ai.tokens_out,
+                   "articles_tracked": len(state["articles"]), "groups": len(state["clusters"])})
+    with open(os.path.join(args.out, "report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    web = os.path.join(config.ROOT, "web", "index.html")
+    if os.path.exists(web):
+        shutil.copy(web, os.path.join(args.out, "index.html"))
+    print(f"Done: {out['count']} stories in feed | AI calls {ai.calls} ({ai.used_model}) | "
+          f"tokens in/out {ai.tokens_in}/{ai.tokens_out}")
+
+
+if __name__ == "__main__":
+    main()

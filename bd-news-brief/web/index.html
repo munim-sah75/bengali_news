@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>সংক্ষেপে খবর</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #f4f2ee; --card: #ffffff; --ink: #1c1b19; --muted: #6b675f; --line: #e4e0d8;
+    --accent: #0b6e4f; --accent-soft: #e3f1ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141412; --card: #1e1d1a; --ink: #eeebe4; --muted: #a29d93; --line: #2e2c28;
+            --accent: #4cc29a; --accent-soft: #1d3029; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font-family: "Hind Siliguri", "Noto Sans Bengali", system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--line); }
+  .top { max-width: 640px; margin: 0 auto; padding: 14px 16px 8px; display: flex; align-items: baseline; justify-content: space-between; }
+  h1 { font-size: 22px; margin: 0; font-weight: 700; letter-spacing: .2px; }
+  h1 span { color: var(--accent); }
+  #updated { font-size: 13px; color: var(--muted); }
+  nav { max-width: 640px; margin: 0 auto; display: flex; gap: 8px; overflow-x: auto; padding: 4px 16px 12px; scrollbar-width: none; }
+  nav::-webkit-scrollbar { display: none; }
+  .chip { flex: none; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 999px;
+          padding: 6px 14px; font: inherit; font-size: 15px; cursor: pointer; }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  main { max-width: 640px; margin: 0 auto; padding: 12px 12px 40px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; margin-bottom: 14px; }
+  .img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: var(--line); }
+  .credit { font-size: 12px; color: var(--muted); padding: 4px 14px 0; text-align: right; }
+  .body { padding: 10px 16px 14px; }
+  .meta { font-size: 13px; color: var(--muted); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .tag { background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 1px 8px; font-weight: 600; }
+  h2 { font-size: 20px; line-height: 1.35; margin: 8px 0 6px; font-weight: 700; }
+  p { font-size: 17px; line-height: 1.65; margin: 0 0 10px; }
+  .src { font-size: 14px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 10px; }
+  .src a { color: var(--accent); text-decoration: none; font-weight: 600; }
+  .src a:hover { text-decoration: underline; }
+  .empty { text-align: center; color: var(--muted); padding: 60px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top"><h1>সংক্ষেপে <span>খবর</span></h1><div id="updated"></div></div>
+  <nav id="tabs"></nav>
+</header>
+<main id="list"><div class="empty">খবর লোড হচ্ছে…</div></main>
+<script>
+const BN = "০১২৩৪৫৬৭৮৯";
+const bn = n => String(n).replace(/\d/g, d => BN[d]);
+function ago(iso) {
+  const m = Math.max(1, Math.round((Date.now() - new Date(iso)) / 60000));
+  if (m < 60) return bn(m) + " মিনিট আগে";
+  const h = Math.round(m / 60);
+  return h < 24 ? bn(h) + " ঘণ্টা আগে" : bn(Math.round(h / 24)) + " দিন আগে";
+}
+function el(tag, attrs = {}, text) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+let data = null, current = "all";
+
+function render() {
+  const list = document.getElementById("list");
+  list.replaceChildren();
+  const stories = data.stories.filter(s => current === "all" || s.category === current);
+  if (!stories.length) { list.append(el("div", {class: "empty"}, "এই বিভাগে এখন কোনো খবর নেই।")); return; }
+  for (const s of stories) {
+    const card = el("article", {class: "card"});
+    if (s.image && s.image.url) {
+      const img = el("img", {class: "img", src: s.image.url, alt: s.image.caption || s.headline, loading: "lazy", referrerpolicy: "no-referrer"});
+      const credit = el("div", {class: "credit"}, s.image.credit);
+      img.onerror = () => { img.remove(); credit.remove(); };
+      card.append(img, credit);
+    }
+    const body = el("div", {class: "body"});
+    const meta = el("div", {class: "meta"});
+    meta.append(el("span", {class: "tag"}, s.category_name), el("span", {}, ago(s.updated_at)));
+    if (s.coverage > 1) meta.append(el("span", {}, bn(s.coverage) + "টি সংবাদমাধ্যমে"));
+    body.append(meta, el("h2", {}, s.headline), el("p", {}, s.summary));
+    const src = el("div", {class: "src"}, "বিস্তারিত: ");
+    s.sources.forEach((x, i) => {
+      if (i) src.append(" · ");
+      src.append(el("a", {href: x.url, target: "_blank", rel: "noopener"}, x.name + " ↗"));
+    });
+    body.append(src);
+    card.append(body);
+    list.append(card);
+  }
+}
+
+function tabs() {
+  const nav = document.getElementById("tabs");
+  const used = new Set(data.stories.map(s => s.category));
+  const cats = [{id: "all", name: "সব খবর"}, ...data.categories.filter(c => used.has(c.id))];
+  nav.replaceChildren(...cats.map(c => {
+    const b = el("button", {class: "chip" + (c.id === current ? " on" : "")}, c.name);
+    b.onclick = () => { current = c.id; tabs(); render(); window.scrollTo({top: 0}); };
+    return b;
+  }));
+}
+
+fetch("news.json", {cache: "no-store"}).then(r => r.json()).then(d => {
+  data = d;
+  document.getElementById("updated").textContent = "হালনাগাদ " + ago(d.generated_at);
+  tabs(); render();
+}).catch(() => {
+  document.getElementById("list").replaceChildren(el("div", {class: "empty"}, "খবর লোড করা যায়নি। একটু পরে আবার চেষ্টা করুন।"));
+});
+</script>
+</body>
+</html>

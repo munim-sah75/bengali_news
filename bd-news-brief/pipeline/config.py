@@ -1,0 +1,81 @@
+"""Settings for the news pipeline. Most can be overridden with environment variables."""
+import json
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+# Categories shown in the app (id -> Bangla label). Order = tab order.
+CATEGORIES = [
+    ("national", "জাতীয়"),
+    ("politics", "রাজনীতি"),
+    ("international", "আন্তর্জাতিক"),
+    ("sports", "খেলা"),
+    ("crime", "অপরাধ"),
+    ("economy", "অর্থনীতি"),
+    ("entertainment", "বিনোদন"),
+    ("technology", "প্রযুক্তি"),
+    ("education", "শিক্ষা"),
+    ("health", "স্বাস্থ্য"),
+    ("environment", "আবহাওয়া ও পরিবেশ"),
+    ("others", "অন্যান্য"),
+]
+CATEGORY_IDS = [c for c, _ in CATEGORIES]
+
+# How far back to look at articles, in hours.
+WINDOW_HOURS = _int("WINDOW_HOURS", 36)
+FIRST_RUN_HOURS = _int("FIRST_RUN_HOURS", 12)
+# Newest items taken from each source per run.
+MAX_ITEMS_PER_SOURCE = _int("MAX_ITEMS_PER_SOURCE", 80)
+
+# Story selection.
+MIN_IMPORTANCE = _int("MIN_IMPORTANCE", 5)          # 1-10, set by the AI editor
+MIN_IMPORTANCE_IF_WIDELY_COVERED = _int("MIN_IMPORTANCE_IF_WIDELY_COVERED", 3)
+WIDE_COVERAGE = _int("WIDE_COVERAGE", 3)            # this many outlets = widely covered
+
+# AI cost controls (per run).
+MAX_LLM_CALLS_PER_RUN = _int("MAX_LLM_CALLS_PER_RUN", 14)
+MAX_EDITOR_ITEMS_PER_RUN = _int("MAX_EDITOR_ITEMS_PER_RUN", 320)
+EDITOR_BATCH = _int("EDITOR_BATCH", 80)
+MAX_SUMMARIES_PER_RUN = _int("MAX_SUMMARIES_PER_RUN", 36)
+SUMMARY_BATCH = _int("SUMMARY_BATCH", 6)
+SOURCES_PER_STORY = _int("SOURCES_PER_STORY", 3)
+EXCERPT_CHARS = _int("EXCERPT_CHARS", 1500)
+
+# Title similarity needed to put two headlines in the same story (0-1).
+CLUSTER_THRESHOLD = float(os.environ.get("CLUSTER_THRESHOLD", "0.30"))
+
+# Gemini models to try, in order. The first one that exists for your key is used.
+GEMINI_MODELS = [m for m in [
+    os.environ.get("GEMINI_MODEL", "").strip(),
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash-lite",
+] if m]
+
+# URL parts that are never news briefs (opinion, galleries, horoscope ...).
+SKIP_URL_PATTERNS = [
+    "/opinion", "/op-ed", "/editorial", "/column", "/photo", "/gallery", "/video",
+    "/horoscope", "/rashifal", "/lifestyle/recipe", "/podcast", "/live/", "/quiz",
+    "/advertorial", "/sponsored", "/feature/rashi",
+]
+
+USER_AGENT = os.environ.get(
+    "BOT_USER_AGENT",
+    "BanglaNewsBriefBot/1.0 (+https://github.com/; short summaries that link back to the original)",
+)
+ROBOTS_AGENT = "BanglaNewsBriefBot"
+
+
+def load_sources():
+    with open(os.path.join(ROOT, "config", "sources.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    return [s for s in data["sources"] if s.get("enabled", True)]

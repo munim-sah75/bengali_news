@@ -1,0 +1,20 @@
+{
+  "_note": "Bangla news portals to read. 'feeds' is optional: leave it empty and the pipeline finds the RSS feed or Google News sitemap itself (via robots.txt and the homepage). Set 'enabled' to false to switch a source off.",
+  "sources": [
+    {"id": "prothomalo",    "name": "প্রথম আলো",            "homepage": "https://www.prothomalo.com",     "feeds": [], "enabled": true},
+    {"id": "jugantor",      "name": "যুগান্তর",              "homepage": "https://www.jugantor.com",       "feeds": [], "enabled": true},
+    {"id": "bdnews24",      "name": "বিডিনিউজ২৪",            "homepage": "https://bangla.bdnews24.com",    "feeds": [], "enabled": true},
+    {"id": "kalerkantho",   "name": "কালের কণ্ঠ",            "homepage": "https://www.kalerkantho.com",    "feeds": [], "enabled": true},
+    {"id": "samakal",       "name": "সমকাল",                "homepage": "https://samakal.com",            "feeds": [], "enabled": true},
+    {"id": "ittefaq",       "name": "ইত্তেফাক",              "homepage": "https://www.ittefaq.com.bd",     "feeds": [], "enabled": true},
+    {"id": "banglatribune", "name": "বাংলা ট্রিবিউন",         "homepage": "https://www.banglatribune.com",  "feeds": [], "enabled": true},
+    {"id": "jagonews24",    "name": "জাগো নিউজ",             "homepage": "https://www.jagonews24.com",     "feeds": ["https://www.jagonews24.com/rss/rss.xml"], "enabled": true},
+    {"id": "dhakapost",     "name": "ঢাকা পোস্ট",            "homepage": "https://www.dhakapost.com",      "feeds": [], "enabled": true},
+    {"id": "bdpratidin",    "name": "বাংলাদেশ প্রতিদিন",       "homepage": "https://www.bd-pratidin.com",    "feeds": [], "enabled": true},
+    {"id": "kalbela",       "name": "কালবেলা",               "homepage": "https://www.kalbela.com",        "feeds": [], "enabled": true},
+    {"id": "ajkerpatrika",  "name": "আজকের পত্রিকা",          "homepage": "https://www.ajkerpatrika.com",   "feeds": [], "enabled": true},
+    {"id": "banglanews24",  "name": "বাংলানিউজ২৪",           "homepage": "https://www.banglanews24.com",   "feeds": [], "enabled": true},
+    {"id": "somoynews",     "name": "সময় নিউজ",              "homepage": "https://www.somoynews.tv",       "feeds": [], "enabled": true},
+    {"id": "bbcbangla",     "name": "বিবিসি বাংলা",           "homepage": "https://www.bbc.com/bengali",    "feeds": ["https://feeds.bbci.co.uk/bengali/rss.xml"], "enabled": true}
+  ]
+}

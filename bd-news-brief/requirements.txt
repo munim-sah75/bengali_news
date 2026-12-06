@@ -1,0 +1,2 @@
+# Optional: gives cleaner article text. The pipeline still works without it.
+trafilatura>=1.12
