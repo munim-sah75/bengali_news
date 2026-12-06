@@ -1,0 +1,63 @@
+name: Update news
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      discover_only:
+        description: "Only check which news sources work (no AI, nothing published)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: update-news
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Check sources
+        if: ${{ inputs.discover_only }}
+        run: python -m pipeline.run --discover
+
+      - id: pages
+        if: ${{ !inputs.discover_only }}
+        uses: actions/configure-pages@v5
+
+      - name: Collect news and write briefs
+        if: ${{ !inputs.discover_only }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          STATE_URL: ${{ steps.pages.outputs.base_url }}/state.json
+          BOT_USER_AGENT: "BanglaNewsBriefBot/1.0 (+https://github.com/${{ github.repository }})"
+        run: python -m pipeline.run --out site
+
+      - if: ${{ !inputs.discover_only }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deploy
+        if: ${{ !inputs.discover_only }}
+        uses: actions/deploy-pages@v4
