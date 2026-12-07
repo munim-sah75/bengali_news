@@ -12,13 +12,14 @@ import argparse
 import hashlib
 import html
 import json
+import math
 import urllib.parse
 import os
 import shutil
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import config, extract, feeds, llm, net, textsim
 
@@ -290,7 +291,7 @@ def run_editor(state, ai):
         return
     existing = [cid for cid, c in clusters.items() if c.get("brief")]
     existing.sort(key=lambda cid: clusters[cid].get("summarized_at", ""), reverse=True)
-    emap = {f"E{i}": cid for i, cid in enumerate(existing[:150], 1)}
+    emap = {f"E{i}": cid for i, cid in enumerate(existing[:300], 1)}
     elines = [f"{eid} | {clusters[cid]['brief']['headline']}" for eid, cid in emap.items()]
 
     schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
@@ -656,6 +657,19 @@ def build_output(state, sources_by_id, now):
     }
 
 
+def ai_budget(state, now):
+    """Spread the daily free quota over the day: per-run limit = fair share of what is left (bursts allowed)."""
+    pacific = now - timedelta(hours=8)  # quota day starts at midnight US Pacific
+    rec = state.setdefault("ai_day", {})
+    if rec.get("date") != pacific.strftime("%Y-%m-%d"):
+        rec.clear()
+        rec.update(date=pacific.strftime("%Y-%m-%d"), calls=0)
+    remaining = max(0, config.DAILY_AI_CALLS - rec["calls"])
+    runs_left = max(1.0, (24 - pacific.hour - pacific.minute / 60) * config.RUNS_PER_HOUR)
+    per_run = min(config.MAX_LLM_CALLS_PER_RUN, remaining, max(4, math.ceil(2 * remaining / runs_left)))
+    return per_run, rec
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -679,6 +693,10 @@ def main():
     state["runs"] = state.get("runs", 0) + 1
     report = {"started": iso(now), "sources": {}}
     ai = llm.MockLLM() if args.mock else llm.Gemini()
+    budget, ai_day = ai_budget(state, now)
+    if not args.mock:
+        ai.max_calls = budget
+        print(f"AI budget this run: {budget} calls (used today: {ai_day['calls']} of {config.DAILY_AI_CALLS})")
     if not args.mock and not ai.key:
         print("WARNING: GEMINI_API_KEY is not set; collecting only, no briefs this run.")
 
@@ -695,6 +713,7 @@ def main():
     backfill_images(state, now)
     verify_images(state)
     print("5) Writing output")
+    ai_day["calls"] += ai.calls
     out = build_output(state, sources_by_id, now)
 
     os.makedirs(args.out, exist_ok=True)

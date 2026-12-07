@@ -42,12 +42,15 @@ WIDE_COVERAGE = _int("WIDE_COVERAGE", 3)            # this many outlets = widely
 # Every category tab gets at least this many stories (if there is news with importance >= 3).
 CATEGORY_MIN = _int("CATEGORY_MIN", 8)
 
-# AI cost controls (per run).
+# AI cost controls.
+# Free tier for Flash-Lite is 500 requests/day per project (resets at midnight US Pacific = 2 PM Bangladesh).
+DAILY_AI_CALLS = _int("DAILY_AI_CALLS", 450)   # keep a safety margin under 500
+RUNS_PER_HOUR = _int("RUNS_PER_HOUR", 2)       # how often the timer runs (2 = every 30 minutes)
 MAX_LLM_CALLS_PER_RUN = _int("MAX_LLM_CALLS_PER_RUN", 30)
 MAX_EDITOR_ITEMS_PER_RUN = _int("MAX_EDITOR_ITEMS_PER_RUN", 500)
-EDITOR_BATCH = _int("EDITOR_BATCH", 100)
+EDITOR_BATCH = _int("EDITOR_BATCH", 60)            # fewer headlines per call = more careful judging
 MAX_SUMMARIES_PER_RUN = _int("MAX_SUMMARIES_PER_RUN", 120)
-SUMMARY_BATCH = _int("SUMMARY_BATCH", 10)
+SUMMARY_BATCH = _int("SUMMARY_BATCH", 5)           # 5 stories per call keeps every brief accurate
 # Stories older than this (hours since first report) only get a brief if importance >= 7.
 FRESH_HOURS = _int("FRESH_HOURS", 18)
 SOURCES_PER_STORY = _int("SOURCES_PER_STORY", 3)
