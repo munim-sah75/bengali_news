@@ -48,7 +48,8 @@ class Gemini:
     def _post(self, model, body):
         req = urllib.request.Request(
             API.format(model=model), data=json.dumps(body).encode("utf-8"), method="POST",
-            headers={"Content-Type": "application/json", "x-goog-api-key": self.key})
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.key,
+                     "User-Agent": "Sarkotha-NewsBrief/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
@@ -184,7 +185,9 @@ class Groq:
     def _post(self, body):
         req = urllib.request.Request(GROQ_API, data=json.dumps(body).encode("utf-8"), method="POST",
                                      headers={"Content-Type": "application/json",
-                                              "Authorization": f"Bearer {self.key}"})
+                                              "Authorization": f"Bearer {self.key}",
+                                              "Accept": "application/json",
+                                              "User-Agent": "Sarkotha-NewsBrief/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
@@ -264,6 +267,10 @@ class Groq:
                 continue
             if status == 401:
                 print("  ! Groq key was refused; check the GROQ_API_KEY secret")
+                self.exhausted = True
+                return None
+            if status == 403:
+                print(f"  ! Groq refused the request (403) {msg[:120]}; backup is off for this run")
                 self.exhausted = True
                 return None
             print(f"  ! Groq error {status}: {msg}")
