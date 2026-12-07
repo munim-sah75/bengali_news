@@ -1,0 +1,75 @@
+name: Build app
+
+# Builds the Android app (folder sarkotha-app) whenever its files change, and publishes the APK
+# as a GitHub Release named after the app version (for example v0.0.1). News updates do not trigger it.
+on:
+  push:
+    paths:
+      - "sarkotha-app/**"
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Find app folder
+        run: |
+          f=$(find . -name settings.gradle.kts -not -path "./.git/*" | head -1)
+          if [ -z "$f" ]; then
+            echo "::error::settings.gradle.kts not found. Upload the sarkotha-app folder to the repo."
+            exit 1
+          fi
+          dir=$(dirname "$f")
+          ver=$(grep -oP 'versionName\s*=\s*"\K[^"]+' "$dir/app/build.gradle.kts" | head -1)
+          echo "APP_DIR=$dir" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$ver" >> "$GITHUB_ENV"
+          echo "App folder: $dir   version: $ver"
+
+      - name: Build APK
+        working-directory: ${{ env.APP_DIR }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: cp "$APP_DIR/app/build/outputs/apk/release/app-release.apk" sarkotha.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sarkotha-${{ env.APP_VERSION }}
+          path: sarkotha.apk
+
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$APP_VERSION"
+          notes="সারকথা $APP_VERSION. Download sarkotha.apk on your phone and install it. (build ${{ github.run_number }})"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # same version built again: replace the APK
+            gh release upload "$tag" sarkotha.apk --clobber
+            gh release edit "$tag" --notes "$notes" --latest
+          else
+            gh release create "$tag" sarkotha.apk --title "সারকথা $APP_VERSION" --notes "$notes" \
+              --target "${{ github.sha }}" --latest
+          fi
+          echo "Download link: https://github.com/${GH_REPO}/releases/latest/download/sarkotha.apk"
