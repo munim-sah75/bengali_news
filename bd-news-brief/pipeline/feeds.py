@@ -269,5 +269,9 @@ def discover(source):
             found.append(HOMEPAGE + home + "/")
             notes.append(f"no feed; using homepage links ({len(links)})")
     if not found:
-        notes.append("nothing found")
+        tried = []
+        for url in candidates[:4]:
+            st = net.fetch(url)[0]
+            tried.append(f"{url.split('/', 3)[-1] or '/'} " + ("blocked by robots.txt" if st == -1 else f"HTTP {st}"))
+        notes.append("nothing found; tried: " + ", ".join(tried))
     return found, notes

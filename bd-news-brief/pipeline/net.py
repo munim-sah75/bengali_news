@@ -10,6 +10,7 @@ import time
 import urllib.parse
 import urllib.request
 import urllib.robotparser
+import zlib
 from urllib.error import HTTPError, URLError
 
 from . import config
@@ -58,7 +59,7 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
         return 404, None
 
     if check_robots and not allowed(url):
-        return 403, None
+        return -1, None  # -1 = the site's robots.txt does not allow our bot here
 
     host = urllib.parse.urlsplit(url).netloc
     with _guard:
@@ -78,12 +79,13 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = r.read(max_bytes)
                 if r.headers.get("Content-Encoding", "").lower() == "gzip" or data[:2] == b"\x1f\x8b":
-                    data = gzip.decompress(data)
+                    # decompressobj keeps whatever arrived if the transfer was cut off part-way
+                    data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data)
                 charset = r.headers.get_content_charset() or "utf-8"
                 return 200, data.decode(charset, errors="replace")
         except HTTPError as e:
             return e.code, None
-        except (URLError, TimeoutError, OSError, ValueError, EOFError) as e:
+        except (URLError, TimeoutError, OSError, ValueError, EOFError, zlib.error) as e:
             print(f"  ! network error {url}: {e}")
             return 0, None
 

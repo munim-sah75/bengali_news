@@ -22,6 +22,8 @@ class Gemini:
         self.used_model = None
         self.tokens_in = 0
         self.tokens_out = 0
+        self.errors = 0          # calls that came back with an error
+        self.last_error = False  # True when the last request failed because of Gemini trouble
 
     @property
     def available(self):
@@ -54,12 +56,14 @@ class Gemini:
                 "responseSchema": schema,
             },
         }
-        rate_limited = 0
+        attempts = 0
+        self.last_error = False
         while self.available:
             model = self.models[0]
             self.calls += 1
             status, data = self._post(model, body)
             if status == 200:
+                self.last_error = False
                 self.used_model = model
                 usage = data.get("usageMetadata", {})
                 self.tokens_in += usage.get("promptTokenCount", 0)
@@ -70,16 +74,25 @@ class Gemini:
                 print(f"  ! model {model} not available, trying next")
                 self.models.pop(0)
                 continue
+            self.errors += 1
+            self.last_error = True
+            attempts += 1
             if status == 429:
-                rate_limited += 1
-                if rate_limited >= 2 or "per day" in msg.lower() or "perday" in msg.lower():
-                    print("  ! Gemini quota reached; remaining work waits for the next run")
+                if "per day" in msg.lower() or "perday" in msg.lower() or attempts >= 3:
+                    print("  ! Gemini limit reached; remaining work waits for the next run")
                     self.exhausted = True
                     return None
-                time.sleep(30)
+                wait = 30 * attempts  # too many requests per minute: slow down
+                print(f"  ! Gemini says too many requests; waiting {wait}s")
+                time.sleep(wait)
                 continue
             if status in (0, 500, 502, 503, 504):
-                time.sleep(8)
+                if attempts >= 4:
+                    print(f"  ! Gemini error {status} four times; these stories are retried next run")
+                    return None
+                wait = 10 * 2 ** (attempts - 1)  # 10s, 20s, 40s: give a busy server time to recover
+                print(f"  ! Gemini error {status} (busy or down); retrying in {wait}s")
+                time.sleep(wait)
                 continue
             print(f"  ! Gemini error {status}: {msg}")
             return None

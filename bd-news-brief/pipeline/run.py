@@ -176,6 +176,14 @@ def collect(sources, state, now, report):
             it["title"], it["image"] = ex["title"], it["image"] or ex["image"]
         keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
         info["empty_runs"] = 0 if keep else info.get("empty_runs", 0) + 1
+        if notes:
+            info["notes"] = notes
+        elif not keep and urls:
+            st = [net.fetch(u)[0] for u in urls[:2]]
+            info["notes"] = [f"feed gave no recent news: {u} " + ("blocked by robots.txt" if s == -1 else f"HTTP {s}")
+                             for u, s in zip(urls, st)]
+        elif keep:
+            info.pop("notes", None)
         return src, info, keep, notes
 
     new_urls = []
@@ -196,7 +204,7 @@ def collect(sources, state, now, report):
                 elif not a.get("image") and it["image"]:
                     a["image"] = https(it["image"], it["url"])
             report["sources"][src["id"]] = {"feeds": info.get("urls", []), "items": len(items), "new": added,
-                                            "discovery": notes}
+                                            "discovery": info.get("notes", [])}
             print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
     return new_urls
 
@@ -305,7 +313,7 @@ def run_editor(state, ai):
     merges, scored = [], 0
     for batch in chunks(todo, config.EDITOR_BATCH):
         if not ai.available:
-            print("  (AI budget used up; remaining stories wait for the next run)")
+            print("  (AI call limit for this run reached; remaining stories wait for the next run)")
             break
         nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
         nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
@@ -484,7 +492,7 @@ def write_briefs(state, ai, sources_by_id, now):
     done = 0
     for batch in chunks(todo, config.SUMMARY_BATCH):
         if not ai.available:
-            print("  (AI budget used up; remaining briefs wait for the next run)")
+            print("  (AI call limit for this run reached; remaining briefs wait for the next run)")
             break
         smap, blocks = {}, []
         for i, cid in enumerate(batch, 1):
@@ -502,7 +510,10 @@ def write_briefs(state, ai, sources_by_id, now):
             blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n" + "\n---\n".join(parts))
         if not blocks:
             continue
-        result = ai.json(system, "\n\n".join(blocks), schema, temperature=0.3) or []
+        raw = ai.json(system, "\n\n".join(blocks), schema, temperature=0.3)
+        if raw is None and getattr(ai, "last_error", False):
+            continue  # Gemini trouble, not the stories' fault: they are tried again next run
+        result = raw or []
         got = set()
         for r in result if isinstance(result, list) else []:
             cid = smap.get(str(r.get("id", "")).strip())
@@ -729,7 +740,7 @@ def main():
     web = os.path.join(config.ROOT, "web", "index.html")
     if os.path.exists(web):
         shutil.copy(web, os.path.join(args.out, "index.html"))
-    print(f"Done: {out['count']} stories in feed | AI calls {ai.calls} ({ai.used_model}) | "
+    print(f"Done: {out['count']} stories in feed | AI calls {ai.calls}, errors {getattr(ai, 'errors', 0)} ({ai.used_model}) | "
           f"tokens in/out {ai.tokens_in}/{ai.tokens_out}")
 
 
