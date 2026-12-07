@@ -385,8 +385,12 @@ class Mistral:
                 print(f"  ! Mistral model {self.model} not available on this plan; trying {self.models[1]}")
                 self.models.pop(0)
                 continue
+            if status == 403 and len(self.models) > 1:
+                print(f"  ! Mistral refused {self.model} (403) {msg[:150]}; trying {self.models[1]}")
+                self.models.pop(0)  # the free plan may not include this model
+                continue
             if status in (401, 403):
-                return self._stop(f"refused the key ({status}); check the MISTRAL_API_KEY secret")
+                return self._stop(f"refused the request ({status}) {msg[:150]}")
             self.errors += 1
             self.last_error = True
             attempts += 1

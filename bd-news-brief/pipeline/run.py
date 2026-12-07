@@ -789,6 +789,7 @@ def build_output(state, sources_by_id, now):
             "published_at": iso(times[0]),
             "updated_at": iso(last),
             "score": score,
+            "ai": c["brief"].get("by", "gemini"),  # which AI wrote the brief (shown with ?ai in the page address)
             "image": image,
             "sources": srcs,
         })
