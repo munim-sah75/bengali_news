@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 import urllib.robotparser
 import zlib
+from collections import Counter
 from urllib.error import HTTPError, URLError
 
 from . import config
@@ -90,10 +91,13 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
             return 0, None
 
 
+PHOTO_PROBLEMS = Counter()  # (website, what it answered) -> count, shown in report.json
+
+
 def image_ok(url):
-    """False only when the photo link is surely broken: the file is gone (404/410) or the link returns
-    something that is not an image. Anything uncertain (a server that refuses bots but serves readers,
-    network trouble) counts as OK; the web page and the app hide a photo that really fails to load."""
+    """False only when the photo file is surely gone (404/410). Anything else - a server that refuses bots or
+    shows them a "verify you are human" page but serves real readers, network trouble - counts as OK;
+    the web page and the app hide a photo that really fails to load for a reader."""
     if os.environ.get("FIXTURE_DIR"):
         return "broken" not in url
     if not allowed(url):
@@ -111,9 +115,13 @@ def image_ok(url):
             with urllib.request.urlopen(req, timeout=15) as r:
                 ctype = r.headers.get("Content-Type", "").lower()
                 r.read(2048)
-                return ctype.startswith(("image/", "application/octet-stream")) or not ctype
+                if not ctype.startswith(("image/", "application/octet-stream")) and ctype:
+                    PHOTO_PROBLEMS[(host, f"answers bots with {ctype.split(';')[0]} (kept)")] += 1
+                return True
         except HTTPError as e:
-            return e.code not in (404, 410)
+            gone = e.code in (404, 410)
+            PHOTO_PROBLEMS[(host, f"HTTP {e.code}" + (" (dropped)" if gone else " (kept)"))] += 1
+            return not gone
         except (URLError, TimeoutError, OSError, ValueError):
             return True
 

@@ -559,7 +559,7 @@ def mark_tried(article, status):
         article["img_tried"] = True
 
 
-IMAGE_CHECK = 2  # version of the photo check; photos judged by an older, stricter check are judged again
+IMAGE_CHECK = 3  # version of the photo check; photos judged by an older, stricter check are judged again
 
 
 def usable_image(article):
@@ -738,6 +738,8 @@ def main():
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     with open(os.path.join(args.out, "state.json"), "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+    report["photo_problems"] = [f"{host}: {what} x{n}" for (host, what), n in net.PHOTO_PROBLEMS.most_common(20)]
+    report["stories_without_photo"] = sum(1 for s in out["stories"] if not s.get("image"))
     report.update({"finished": iso(now_utc()), "stories": out["count"], "ai_calls": ai.calls,
                    "ai_model": ai.used_model, "tokens_in": ai.tokens_in, "tokens_out": ai.tokens_out,
                    "articles_tracked": len(state["articles"]), "groups": len(state["clusters"])})
