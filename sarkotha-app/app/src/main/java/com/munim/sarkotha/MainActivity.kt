@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabsIntent
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -39,12 +41,14 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,9 +57,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -72,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -139,7 +146,8 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
     val state by vm.state.collectAsState()
     val context = LocalContext.current
     val feed = state.feed
-    var showMenu by remember { mutableStateOf(false) }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
 
     val usedCategories = remember(feed) {
         if (feed == null) {
@@ -163,6 +171,29 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         pagerState.scrollToPage(0)
     }
 
+    BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = drawerState.isOpen, // no side swipe while reading: it would fight the story swipe
+        drawerContent = {
+            ModalDrawerSheet {
+                MenuList(
+                    categories = usedCategories,
+                    counts = feed?.stories?.groupingBy { it.category }?.eachCount() ?: emptyMap(),
+                    total = feed?.stories?.size ?: 0,
+                    selected = state.category,
+                    sortLatest = state.sortLatest,
+                    generatedAt = feed?.generatedAt ?: 0L,
+                    onCategory = { vm.selectCategory(it); scope.launch { drawerState.close() } },
+                    onSort = { latest ->
+                        if (latest != state.sortLatest) vm.toggleSort()
+                        scope.launch { drawerState.close() }
+                    },
+                )
+            }
+        },
+    ) {
     Box(
         Modifier
             .fillMaxSize()
@@ -174,6 +205,9 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
             else -> VerticalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
+                beyondViewportPageCount = 1, // the next story (and its photo) is ready before you swipe
+                // a short swipe is enough: past 15% of the screen, it moves to the next story
+                flingBehavior = PagerDefaults.flingBehavior(state = pagerState, snapPositionalThreshold = 0.15f),
                 key = { page -> stories.getOrNull(page)?.id ?: "end" },
             ) { page ->
                 val story = stories.getOrNull(page)
@@ -197,7 +231,7 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                 .padding(horizontal = 14.dp, vertical = 8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                RoundButton(Icons.Filled.Menu, "বিভাগ ও সাজানো") { showMenu = true }
+                RoundButton(Icons.Filled.Menu, "বিভাগ ও সাজানো") { scope.launch { drawerState.open() } }
                 Spacer(Modifier.weight(1f))
                 if (stories.isNotEmpty()) {
                     val shown = minOf(pagerState.currentPage + 1, stories.size)
@@ -219,17 +253,6 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         }
     }
 
-    if (showMenu) {
-        ModalBottomSheet(onDismissRequest = { showMenu = false }) {
-            MenuSheet(
-                categories = usedCategories,
-                selected = state.category,
-                sortLatest = state.sortLatest,
-                generatedAt = feed?.generatedAt ?: 0L,
-                onCategory = { vm.selectCategory(it); showMenu = false },
-                onSort = { latest -> if (latest != state.sortLatest) vm.toggleSort(); showMenu = false },
-            )
-        }
     }
 }
 
@@ -251,14 +274,29 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
         ) {
             var imageFailed by remember(s.id) { mutableStateOf(false) }
             if (s.imageUrl != null && !imageFailed) {
+                // the whole photo is shown (nothing cut off); the empty space around it is a blurred copy
+                AsyncImage(
+                    model = s.imageUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF1C1B19))
+                        .blur(28.dp),
+                )
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.35f)),
+                )
                 AsyncImage(
                     model = s.imageUrl,
                     contentDescription = s.headline,
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                     onError = { imageFailed = true },
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(colors.surfaceVariant),
+                        .padding(bottom = overlap),
                 )
             } else {
                 Box(
@@ -299,7 +337,6 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
             Column(
                 Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 16.dp),
             ) {
@@ -307,6 +344,8 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
                     s.headline,
                     style = type.titleLarge.copy(fontWeight = FontWeight.Bold, fontSize = 21.sp, lineHeight = 30.sp),
                     color = colors.onSurface,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.clickable(enabled = s.sources.isNotEmpty()) {
                         s.sources.firstOrNull()?.let { onOpen(it.url) }
                     },
@@ -338,10 +377,16 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
                     }
                     Text(meta, style = type.labelMedium, color = colors.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp))
                 }
+                var textSize by remember(s.id) { mutableStateOf(17f) }
                 Text(
                     s.summary,
-                    style = type.bodyLarge.copy(fontSize = 17.sp, lineHeight = 28.sp),
+                    style = type.bodyLarge.copy(fontSize = textSize.sp, lineHeight = (textSize * 1.62f).sp),
                     color = colors.onSurface,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { r -> if (r.hasVisualOverflow && textSize > 12.5f) textSize -= 0.75f },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                 )
                 HorizontalDivider(Modifier.padding(top = 14.dp, bottom = 4.dp), color = colors.surfaceVariant)
                 FlowRow {
@@ -418,10 +463,11 @@ private fun EndPage(empty: Boolean) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MenuSheet(
+private fun MenuList(
     categories: List<Category>,
+    counts: Map<String, Int>,
+    total: Int,
     selected: String,
     sortLatest: Boolean,
     generatedAt: Long,
@@ -429,48 +475,65 @@ private fun MenuSheet(
     onSort: (Boolean) -> Unit,
 ) {
     val type = MaterialTheme.typography
+    val colors = MaterialTheme.colorScheme
     Column(
         Modifier
-            .fillMaxWidth()
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+            .padding(horizontal = 12.dp, vertical = 12.dp),
     ) {
-        Text("সাজানো", style = type.titleMedium, fontWeight = FontWeight.Bold)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp, bottom = 18.dp)) {
-            MenuChip("সর্বশেষ", sortLatest) { onSort(true) }
-            MenuChip("গুরুত্বপূর্ণ", !sortLatest) { onSort(false) }
-        }
-        Text("বিভাগ", style = type.titleMedium, fontWeight = FontWeight.Bold)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(top = 8.dp),
-        ) {
-            (listOf(Category(ALL, "সব খবর")) + categories).forEach { c ->
-                MenuChip(c.name, c.id == selected) { onCategory(c.id) }
-            }
+        Text(
+            text = buildAnnotatedString {
+                append("সার")
+                withStyle(SpanStyle(color = colors.primary)) { append("কথা") }
+            },
+            style = type.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 12.dp),
+        )
+        SectionTitle("সাজানো")
+        MenuRow("সর্বশেষ খবর আগে", sortLatest, null) { onSort(true) }
+        MenuRow("গুরুত্বপূর্ণ খবর আগে", !sortLatest, null) { onSort(false) }
+        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = colors.surfaceVariant)
+        SectionTitle("বিভাগ")
+        MenuRow("সব খবর", selected == ALL, total) { onCategory(ALL) }
+        categories.forEach { c ->
+            MenuRow(c.name, c.id == selected, counts[c.id] ?: 0) { onCategory(c.id) }
         }
         if (generatedAt > 0L) {
             Text(
                 "হালনাগাদ " + timeAgo(generatedAt) + " · সংস্করণ " + bnVersion(BuildConfig.VERSION_NAME),
                 style = type.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 18.dp),
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, top = 16.dp),
             )
         }
     }
 }
 
 @Composable
-private fun MenuChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    FilterChip(
+private fun SectionTitle(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
+    )
+}
+
+@Composable
+private fun MenuRow(label: String, selected: Boolean, count: Int?, onClick: () -> Unit) {
+    NavigationDrawerItem(
+        label = { Text(label, fontSize = 16.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal) },
         selected = selected,
         onClick = onClick,
-        label = { Text(label, fontSize = 15.sp) },
-        shape = RoundedCornerShape(50),
-        colors = FilterChipDefaults.filterChipColors(
-            selectedContainerColor = MaterialTheme.colorScheme.primary,
-            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-        ),
+        badge = if (count != null) {
+            { Text(bn(count), style = MaterialTheme.typography.labelMedium) }
+        } else {
+            null
+        },
     )
 }
 
