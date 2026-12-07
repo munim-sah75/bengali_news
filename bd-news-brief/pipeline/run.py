@@ -480,8 +480,7 @@ def write_briefs(state, ai, sources_by_id, now):
     for u, ex in pages.items():
         mark_tried(arts[u], ex["status"])
         apply_page_date(arts[u], ex, now)
-        if ex["image"] and not arts[u].get("image"):
-            arts[u]["image"] = https(ex["image"], u)
+        note_page_photo(arts[u], ex, u)
 
     schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
         "id": {"type": "STRING"}, "headline": {"type": "STRING"}, "summary": {"type": "STRING"},
@@ -567,6 +566,22 @@ def usable_image(article):
     return bool(article.get("image")) and not rejected
 
 
+def note_page_photo(article, ex, url):
+    """Remember the photo printed on the article's own page. It is used when the news-list photo is missing or
+    dead; otherwise the news-list photo stays (page photos often carry the outlet's logo banner)."""
+    if ex.get("status") in (200, 401, 403, 404, 410) or article.get("img_tries", 0) >= 3:
+        article["page_done"] = True
+    img = https(ex.get("image", ""), url)
+    if not img:
+        return False
+    article["page_image"] = img
+    if not usable_image(article) and img != article.get("image"):
+        article["image"] = img
+        article.pop("image_ok", None)
+        article.pop("image_check", None)
+    return True
+
+
 def verify_images(state, limit=120):
     """Check unverified photo links of stories in the feed; dead or blocked links are dropped."""
     arts, todo = state["articles"], []
@@ -586,11 +601,18 @@ def verify_images(state, limit=120):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda u: (u, net.image_ok(arts[u]["image"])), todo))
     bad = 0
+    swapped = 0
     for u, ok in results:
-        arts[u]["image_ok"] = ok
-        arts[u]["image_check"] = IMAGE_CHECK
+        a = arts[u]
+        a["image_ok"] = ok
+        a["image_check"] = IMAGE_CHECK
+        if not ok and a.get("page_image") and a["page_image"] != a["image"]:
+            a["image"] = a["page_image"]  # news-list photo is dead: use the article page's photo instead
+            a.pop("image_ok", None)
+            a.pop("image_check", None)
+            swapped += 1
         bad += not ok
-    print(f"  checked {len(todo)} photo links, {bad} did not load")
+    print(f"  checked {len(todo)} photo links, {bad} did not load" + (f", {swapped} replaced by the article page's photo" if swapped else ""))
 
 
 def backfill_images(state, now, limit=60):
@@ -599,7 +621,7 @@ def backfill_images(state, now, limit=60):
     for c in state["clusters"].values():
         if not c.get("brief") or any(usable_image(arts[u]) for u in c["articles"]):
             continue
-        untried = [u for u in c["articles"] if not arts[u].get("img_tried") and not arts[u].get("image")]
+        untried = [u for u in c["articles"] if not arts[u].get("page_done") and arts[u].get("img_tries", 0) < 3]
         jobs += untried[:3]
     jobs = jobs[:limit]
     if not jobs:
@@ -608,11 +630,7 @@ def backfill_images(state, now, limit=60):
     for u, ex in fetch_pages(jobs).items():
         mark_tried(arts[u], ex["status"])
         apply_page_date(arts[u], ex, now)
-        img = https(ex["image"], u)
-        if img:
-            arts[u]["image"] = img
-            arts[u].pop("image_ok", None)
-            arts[u].pop("image_check", None)
+        if note_page_photo(arts[u], ex, u):
             found += 1
     print(f"  looked for missing photos on {len(jobs)} pages, found {found}")
 
