@@ -44,7 +44,19 @@ CATEGORY_MIN = _int("CATEGORY_MIN", 8)
 
 # AI cost controls.
 # Free tier for Flash-Lite is 500 requests/day per project (resets at midnight US Pacific = 2 PM Bangladesh).
-DAILY_AI_CALLS = _int("DAILY_AI_CALLS", 450)   # keep a safety margin under 500
+DAILY_AI_CALLS = _int("DAILY_AI_CALLS", 450)   # keep a safety margin under 500 (default for any model not listed below)
+# Each model has its own free daily allowance. Order of use is GEMINI_MODELS below: the main model writes
+# everything until its allowance is used up, then the next one continues. Kept a little under Google's numbers.
+MODEL_DAILY_LIMITS = {
+    "gemini-3.5-flash-lite": _int("LIMIT_35_FLASH_LITE", 450),  # Google: 500/day
+    "gemini-3.1-flash-lite": _int("LIMIT_31_FLASH_LITE", 450),  # Google: 500/day
+    "gemini-3.8-flash": _int("LIMIT_38_FLASH", 18),             # Google: 20/day
+    "gemini-2.5-flash-lite": 0,                                 # shut down by Google; never used
+}
+
+
+def model_daily_limit(model):
+    return MODEL_DAILY_LIMITS.get(model, DAILY_AI_CALLS)
 RUNS_PER_HOUR = _int("RUNS_PER_HOUR", 2)       # how often the timer runs (2 = every 30 minutes)
 MAX_LLM_CALLS_PER_RUN = _int("MAX_LLM_CALLS_PER_RUN", 30)
 MAX_EDITOR_ITEMS_PER_RUN = _int("MAX_EDITOR_ITEMS_PER_RUN", 500)

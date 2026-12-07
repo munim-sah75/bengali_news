@@ -19,6 +19,8 @@ from . import config
 MIN_INTERVAL = float(os.environ.get("MIN_REQUEST_INTERVAL", "0.8"))  # seconds between hits to one site
 
 _locks = {}
+_host_fails = {}   # website -> network failures this run
+MAX_HOST_FAILS = 2  # after this many time-outs/connection failures, skip the website until the next run
 _last = {}
 _robots = {}
 _guard = threading.Lock()
@@ -50,7 +52,7 @@ def ascii_url(url):
                                     urllib.parse.quote(p.query, safe=safe + "?"), ""))
 
 
-def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
+def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
     """Return (status, text). status is 0 on network error; text is None unless 200."""
     if os.environ.get("FIXTURE_DIR"):
         path = _fixture_map().get(url)
@@ -59,6 +61,9 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
                 return 200, f.read()
         return 404, None
 
+    host = urllib.parse.urlsplit(url).netloc
+    if _host_fails.get(host, 0) >= MAX_HOST_FAILS:
+        return 0, None  # this website is not answering this run; do not wait on it again
     if check_robots and not allowed(url):
         return -1, None  # -1 = the site's robots.txt does not allow our bot here
 
@@ -87,6 +92,11 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
         except HTTPError as e:
             return e.code, None
         except (URLError, TimeoutError, OSError, ValueError, EOFError, zlib.error) as e:
+            if isinstance(e, (URLError, TimeoutError, OSError)) and not isinstance(e, HTTPError):
+                _host_fails[host] = _host_fails.get(host, 0) + 1
+                if _host_fails[host] == MAX_HOST_FAILS:
+                    print(f"  ! {host} is not answering; skipping it for the rest of this run")
+                    return 0, None
             print(f"  ! network error {url}: {e}")
             return 0, None
 

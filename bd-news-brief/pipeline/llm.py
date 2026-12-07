@@ -13,6 +13,9 @@ API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateC
 
 
 class Gemini:
+    """Uses the models in order: the main model first, then the backups. Each model has its own free daily
+    allowance; a model whose allowance is used up today, or that keeps failing this run, is skipped."""
+
     def __init__(self):
         self.key = os.environ.get("GEMINI_API_KEY", "").strip()
         self.models = list(config.GEMINI_MODELS)
@@ -23,12 +26,24 @@ class Gemini:
         self.tokens_in = 0
         self.tokens_out = 0
         self.errors = 0          # calls that came back with an error
+        self.ok_calls = 0        # calls that came back with an answer (the per-run limit counts these)
+        self.max_errors = 12     # failed tries allowed per run, so an unstable Gemini cannot stall a run
         self.down = set()        # models that kept failing in this run: later batches skip them
         self.last_error = False  # True when the last request failed because of Gemini trouble
+        self.day_counts = {}     # model -> requests sent today (shared with the saved state)
+        self.answered_by = {}    # model -> answers this run (for the log)
+
+    def usable(self, model):
+        limit = config.model_daily_limit(model)
+        return model not in self.down and self.day_counts.get(model, 0) < limit
+
+    def _first_usable(self, start=0):
+        return next((i for i in range(start, len(self.models)) if self.usable(self.models[i])), None)
 
     @property
     def available(self):
-        return bool(self.key) and not self.exhausted and self.calls < self.max_calls and self.models
+        return (bool(self.key) and not self.exhausted and self._first_usable() is not None
+                and self.ok_calls < self.max_calls and self.errors < self.max_errors)
 
     def _post(self, model, body):
         req = urllib.request.Request(
@@ -46,6 +61,13 @@ class Gemini:
             print(f"  ! Gemini network error: {e}")
             return 0, {}
 
+    def _switch(self, idx, why):
+        """Move to the next usable backup model; returns its index or None."""
+        nxt = self._first_usable(idx + 1)
+        if nxt is not None:
+            print(f"  ! {self.models[idx]} {why}; using backup model {self.models[nxt]}")
+        return nxt
+
     def json(self, system, prompt, schema, temperature=0.3):
         """Ask for JSON matching `schema`. Returns parsed JSON or None."""
         body = {
@@ -58,18 +80,18 @@ class Gemini:
             },
         }
         attempts = 0
-        # which model in the list: 0 = main model, then the backups (skipping any that failed earlier this run)
-        idx = next((i for i, m in enumerate(self.models) if m not in self.down), len(self.models) - 1)
+        idx = self._first_usable()
         self.last_error = False
-        while self.available:
-            if idx >= len(self.models):
-                return None
+        while self.available and idx is not None:
             model = self.models[idx]
             self.calls += 1
+            self.day_counts[model] = self.day_counts.get(model, 0) + 1
             status, data = self._post(model, body)
             if status == 200:
+                self.ok_calls += 1
                 self.last_error = False
                 self.used_model = model
+                self.answered_by[model] = self.answered_by.get(model, 0) + 1
                 usage = data.get("usageMetadata", {})
                 self.tokens_in += usage.get("promptTokenCount", 0)
                 self.tokens_out += usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
@@ -77,30 +99,41 @@ class Gemini:
             msg = json.dumps(data)[:300]
             if status == 404 or (status == 400 and "model" in msg.lower() and "not" in msg.lower()):
                 print(f"  ! model {model} not available, trying next")
-                self.models.pop(idx)
+                self.down.add(model)
+                idx = self._first_usable(idx + 1)
+                attempts = 0
                 continue
             self.errors += 1
             self.last_error = True
             attempts += 1
             if status == 429:
-                if "per day" in msg.lower() or "perday" in msg.lower() or attempts >= 3:
-                    print("  ! Gemini limit reached; remaining work waits for the next run")
-                    self.exhausted = True
-                    return None
+                low = msg.lower()
+                if "per day" in low or "perday" in low or "daily" in low or attempts >= 3:
+                    # this model's free allowance is used up for today: the next model has its own allowance
+                    self.day_counts[model] = max(self.day_counts.get(model, 0), config.model_daily_limit(model))
+                    idx = self._switch(idx, "has used its free daily allowance")
+                    attempts = 0
+                    if idx is None:
+                        print("  ! every model's free daily allowance is used; AI work waits until 2 PM (Bangladesh)")
+                        self.exhausted = True
+                        return None
+                    continue
                 wait = 30 * attempts  # too many requests per minute: slow down
                 print(f"  ! Gemini says too many requests; waiting {wait}s")
                 time.sleep(wait)
                 continue
             if status in (0, 500, 502, 503, 504):
                 if attempts >= 4:
-                    if idx + 1 < len(self.models):
-                        # main model keeps failing (Google outage): let the backup model do this batch
-                        self.down.add(model)
-                        idx += 1
-                        attempts = 2  # backup gets 2 tries
-                        print(f"  ! {model} keeps failing; using backup model {self.models[idx]} for this batch")
+                    self.down.add(model)
+                    nxt = self._switch(idx, "keeps failing")
+                    if nxt is not None:
+                        idx, attempts = nxt, 3  # backup gets 1 try: if the main model is down, backups usually are too
                         continue
-                    print(f"  ! Gemini error {status} four times; these stories are retried next run")
+                    if self._first_usable() is None:
+                        print("  ! Gemini is down for every model right now; AI work waits for the next run")
+                        self.exhausted = True
+                    else:
+                        print(f"  ! Gemini error {status} four times; these stories are retried next run")
                     return None
                 wait = 10 * 2 ** (attempts - 1)  # 10s, 20s, 40s: give a busy server time to recover
                 print(f"  ! Gemini error {status} (busy or down); retrying in {wait}s")
@@ -109,7 +142,6 @@ class Gemini:
             print(f"  ! Gemini error {status}: {msg}")
             return None
         return None
-
 
 def _parse(data):
     try:

@@ -134,6 +134,9 @@ def collect(sources, state, now, report):
 
     def work(src):
         info = dict(state["feeds"].get(src["id"], {}))
+        nxt = parse_iso(info.get("next_check"))
+        if nxt and now < nxt:
+            return src, info, [], ["(paused)"]  # not answering lately: checked again at next_check
         urls = src.get("feeds") or info.get("urls") or []
         checked = parse_iso(info.get("checked_at"))
         age = (now - checked).total_seconds() if checked else 10 ** 9
@@ -176,10 +179,22 @@ def collect(sources, state, now, report):
             it["title"], it["image"] = ex["title"], it["image"] or ex["image"]
         keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
         info["empty_runs"] = 0 if keep else info.get("empty_runs", 0) + 1
+        if keep:
+            # working: back to every run
+            info["last_ok"] = iso(now)
+            for k in ("down_since", "next_check"):
+                info.pop(k, None)
+        else:
+            # not working: check again after 6 h on the first day, then daily, then every 3 days
+            info.setdefault("down_since", iso(now))
+            down_h = (now - parse_iso(info["down_since"])).total_seconds() / 3600
+            wait = 6 if down_h < 24 else 24 if down_h < 72 else 72
+            info["next_check"] = iso(now + timedelta(hours=wait))
         if notes:
             info["notes"] = notes
         elif not keep and urls:
-            st = [net.fetch(u)[0] for u in urls[:2]]
+            probe = [u[len(feeds.HOMEPAGE):] if u.startswith(feeds.HOMEPAGE) else u for u in urls[:2]]
+            st = [net.fetch(u)[0] for u in probe]
             info["notes"] = [f"feed gave no recent news: {u} " + ("blocked by robots.txt" if s == -1 else f"HTTP {s}")
                              for u, s in zip(urls, st)]
         elif keep:
@@ -205,7 +220,10 @@ def collect(sources, state, now, report):
                     a["image"] = https(it["image"], it["url"])
             report["sources"][src["id"]] = {"feeds": info.get("urls", []), "items": len(items), "new": added,
                                             "discovery": info.get("notes", [])}
-            print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
+            if notes == ["(paused)"]:
+                print(f"  {src['id']:<14} not answering lately; next check {info.get('next_check', '')[11:16]} UTC")
+            else:
+                print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
     return new_urls
 
 
@@ -291,9 +309,9 @@ def run_editor(state, ai):
     clusters = state["clusters"]
     todo = [cid for cid, c in clusters.items()
             if c.get("importance") is None or coverage(state, c) >= c.get("scored_coverage", 0) + 2]
-    todo.sort(key=lambda cid: (coverage(state, clusters[cid]),
-                               max(state["articles"][u]["published"] for u in clusters[cid]["articles"])),
-              reverse=True)
+    todo.sort(key=lambda cid: (max(state["articles"][u]["published"] for u in clusters[cid]["articles"]),
+                               coverage(state, clusters[cid])),
+              reverse=True)  # newest headlines first
     todo = todo[:config.MAX_EDITOR_ITEMS_PER_RUN]
     if not todo:
         return
@@ -311,9 +329,13 @@ def run_editor(state, ai):
     system = EDITOR_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
 
     merges, scored = [], 0
+    editor_cap = max(2, int(ai.max_calls * 0.4))  # keep most of the run's AI answers for writing briefs
     for batch in chunks(todo, config.EDITOR_BATCH):
         if not ai.available:
             print("  (AI call limit for this run reached; remaining stories wait for the next run)")
+            break
+        if getattr(ai, "ok_calls", 0) >= editor_cap:
+            print("  (editor's share of this run's AI calls used; remaining headlines are judged next run)")
             break
         nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
         nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
@@ -699,7 +721,8 @@ def ai_budget(state, now):
     if rec.get("date") != pacific.strftime("%Y-%m-%d"):
         rec.clear()
         rec.update(date=pacific.strftime("%Y-%m-%d"), calls=0)
-    remaining = max(0, config.DAILY_AI_CALLS - rec["calls"])
+    used = rec.setdefault("models", {})
+    remaining = sum(max(0, config.model_daily_limit(m) - used.get(m, 0)) for m in config.GEMINI_MODELS)
     runs_left = max(1.0, (24 - pacific.hour - pacific.minute / 60) * config.RUNS_PER_HOUR)
     per_run = min(config.MAX_LLM_CALLS_PER_RUN, remaining, max(4, math.ceil(2 * remaining / runs_left)))
     return per_run, rec
@@ -731,7 +754,10 @@ def main():
     budget, ai_day = ai_budget(state, now)
     if not args.mock:
         ai.max_calls = budget
-        print(f"AI budget this run: {budget} calls (used today: {ai_day['calls']} of {config.DAILY_AI_CALLS})")
+        ai.day_counts = ai_day["models"]  # shared: counts are saved with the state
+        today = ", ".join(f"{m.replace('gemini-', '')} {ai_day['models'].get(m, 0)}/{config.model_daily_limit(m)}"
+                          for m in config.GEMINI_MODELS if config.model_daily_limit(m) > 0)
+        print(f"AI budget this run: {budget} answers (used today: {today})")
     if not args.mock and not ai.key:
         print("WARNING: GEMINI_API_KEY is not set; collecting only, no briefs this run.")
 
@@ -756,6 +782,16 @@ def main():
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     with open(os.path.join(args.out, "state.json"), "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+    report["source_health"] = []
+    for s_ in sources:
+        f = state["feeds"].get(s_["id"], {})
+        if f.get("down_since"):
+            why = (f.get("notes") or ["no news found"])[-1]
+            report["source_health"].append(
+                f"{s_['id']}: NOT WORKING since {f['down_since'][:16]} UTC; last worked {(f.get('last_ok') or 'never')[:16]}; "
+                f"next check {f.get('next_check', '')[:16]} UTC; reason: {why}")
+        else:
+            report["source_health"].append(f"{s_['id']}: working (last news {(f.get('last_ok') or '')[:16]} UTC)")
     report["photo_problems"] = [f"{host}: {what} x{n}" for (host, what), n in net.PHOTO_PROBLEMS.most_common(20)]
     report["stories_without_photo"] = sum(1 for s in out["stories"] if not s.get("image"))
     report.update({"finished": iso(now_utc()), "stories": out["count"], "ai_calls": ai.calls,
@@ -766,7 +802,8 @@ def main():
     web = os.path.join(config.ROOT, "web", "index.html")
     if os.path.exists(web):
         shutil.copy(web, os.path.join(args.out, "index.html"))
-    print(f"Done: {out['count']} stories in feed | AI calls {ai.calls}, errors {getattr(ai, 'errors', 0)} ({ai.used_model}) | "
+    by = ", ".join(f"{m.replace('gemini-', '')}: {n}" for m, n in getattr(ai, "answered_by", {}).items()) or ai.used_model
+    print(f"Done: {out['count']} stories in feed | AI answers {getattr(ai, 'ok_calls', ai.calls)}, failed tries {getattr(ai, 'errors', 0)} ({by}) | "
           f"tokens in/out {ai.tokens_in}/{ai.tokens_out}")
 
 
