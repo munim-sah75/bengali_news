@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Raise BOTH for every new app version: versionCode by 1, versionName as you like (0.0.2, 0.0.3, ...).
-        versionCode = 1
-        versionName = "0.0.1"
+        versionCode = 2
+        versionName = "0.0.2"
     }
 
     signingConfigs {
