@@ -288,6 +288,125 @@ def _schema_fields(schema):
     return "; ".join(out)
 
 
+MISTRAL_API = "https://api.mistral.ai/v1/chat/completions"
+
+
+class Mistral:
+    """Third backup, from another company (Mistral, France), used when Gemini and Gemma are out and before Groq.
+    Free plan: about 1 request per second and a very large monthly token allowance. Tries the best model first;
+    a model the free plan does not offer is skipped. Anything unexpected turns it off for the run."""
+
+    def __init__(self):
+        self.key = os.environ.get("MISTRAL_API_KEY", "").strip()
+        self.models = [m for m in dict.fromkeys([config.MISTRAL_MODEL] + list(config.MISTRAL_BACKUP_MODELS)) if m]
+        self.calls = self.ok_calls = self.errors = 0
+        self.max_calls = config.MISTRAL_CALLS_PER_RUN
+        self.tokens_in = self.tokens_out = 0
+        self.exhausted = False
+        self.last_error = False
+        self.used_model = None
+        self.last_sent = 0.0
+
+    @property
+    def model(self):
+        return self.models[0] if self.models else ""
+
+    @property
+    def available(self):
+        return bool(self.key) and bool(self.models) and not self.exhausted and self.ok_calls < self.max_calls \
+            and self.errors < 4
+
+    def _post(self, body):
+        req = urllib.request.Request(MISTRAL_API, data=json.dumps(body).encode("utf-8"), method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f"Bearer {self.key}",
+                                              "Accept": "application/json",
+                                              "User-Agent": "Sarkotha-NewsBrief/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=150) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            except ValueError:
+                return e.code, {}
+        except (URLError, TimeoutError, OSError, ValueError) as e:
+            print(f"  ! Mistral network error: {e}")
+            return 0, {}
+
+    def _stop(self, why):
+        print(f"  ! Mistral {why}; Mistral is off for this run")
+        self.exhausted = True
+        return None
+
+    def json(self, system, prompt, schema, temperature=0.3):
+        system2 = (system + "\n\nReply with JSON only: an object {\"items\": [...]} with one item per input, "
+                   "each item having these fields: " + _schema_fields(schema))
+        attempts = 0
+        self.last_error = False
+        while self.available:
+            body = {"model": self.model,
+                    "messages": [{"role": "system", "content": system2}, {"role": "user", "content": prompt}],
+                    "temperature": temperature,
+                    "response_format": {"type": "json_object"},
+                    "max_tokens": 8000}
+            gap = time.time() - self.last_sent
+            if gap < 1.2:
+                time.sleep(1.2 - gap)  # free plan: about one request per second
+            self.last_sent = time.time()
+            self.calls += 1
+            status, data = self._post(body)
+            if status == 200:
+                usage = data.get("usage") or {}
+                self.tokens_in += usage.get("prompt_tokens", 0)
+                self.tokens_out += usage.get("completion_tokens", 0)
+                try:
+                    text = data["choices"][0]["message"]["content"]
+                    if isinstance(text, list):  # some models answer in parts
+                        text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+                    obj = json.loads(text)
+                except (KeyError, IndexError, TypeError, ValueError):
+                    self.errors += 1
+                    self.last_error = True
+                    print("  ! could not read Mistral JSON")
+                    return None
+                result = obj.get("items") if isinstance(obj, dict) else obj
+                if not isinstance(result, list):
+                    self.errors += 1
+                    self.last_error = True
+                    print("  ! Mistral answer was not a list")
+                    return None
+                self.ok_calls += 1
+                self.used_model = "mistral:" + self.model
+                return result
+            msg = json.dumps(data)[:300]
+            low = msg.lower()
+            if status in (400, 404) and "model" in low and len(self.models) > 1:
+                print(f"  ! Mistral model {self.model} not available on this plan; trying {self.models[1]}")
+                self.models.pop(0)
+                continue
+            if status in (401, 403):
+                return self._stop(f"refused the key ({status}); check the MISTRAL_API_KEY secret")
+            self.errors += 1
+            self.last_error = True
+            attempts += 1
+            if status == 429:
+                if "month" in low or "quota" in low:
+                    return self._stop("free allowance is used up")
+                if attempts >= 3:
+                    return self._stop("says too many requests")
+                time.sleep(10 * attempts)
+                continue
+            if status in (0, 500, 502, 503, 504):
+                if attempts >= 2:
+                    return self._stop(f"error {status} twice (busy or down)")
+                print(f"  ! Mistral error {status}; retrying in 10s")
+                time.sleep(10)
+                continue
+            return self._stop(f"error {status}: {msg[:150]}")
+        return None
+
+
 class Groq:
     """Emergency backup from another company, used only when every Gemini model is down or used up.
     Kept inside Groq's free limits: tokens per minute (calls are spaced out) and tokens per day."""

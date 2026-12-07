@@ -66,6 +66,14 @@ GEMMA_EDITOR_CALLS = 4         # of those, at most this many for the editor
 GEMMA_EDITOR_BATCH = 30        # headlines per editor call
 GEMMA_SUMMARY_BATCH = 3        # stories per brief call
 GEMMA_EXCERPT_CHARS = 1200     # source text per outlet
+# Third backup, before Groq: Mistral (free "Experiment" plan; key in the MISTRAL_API_KEY secret).
+MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "").strip() or "mistral-large-latest"
+MISTRAL_BACKUP_MODELS = ["mistral-medium-latest", "mistral-small-latest"]  # if the free plan lacks the first
+MISTRAL_CALLS_PER_RUN = _int("MISTRAL_CALLS_PER_RUN", 30)
+MISTRAL_EDITOR_CALLS = 10      # of those, at most this many for the editor (the rest write briefs)
+MISTRAL_EDITOR_BATCH = 60      # headlines per editor call (large allowance: same as Gemini)
+MISTRAL_SUMMARY_BATCH = 5      # stories per brief call (same as Gemini)
+MISTRAL_EXCERPT_CHARS = 1500   # source text per outlet (same as Gemini)
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
 GROQ_DAILY_TOKENS = _int("GROQ_DAILY_TOKENS", 180000)   # safety margin under 200K
 GROQ_TOKENS_PER_MINUTE = _int("GROQ_TOKENS_PER_MINUTE", 7000)  # safety margin under 8K
