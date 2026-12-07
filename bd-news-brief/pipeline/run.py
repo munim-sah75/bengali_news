@@ -551,6 +551,11 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         if on_backup and not announced:
             print("  Gemini is out; emergency backup (Groq) writes the most important new stories")
             announced = True
+            # the backup can write only a few briefs: the last 3 hours' news goes first, so the feed stays current
+            rest = todo[pos:]
+            recent = [cid for cid in rest if age_h(clusters[cid]) <= 3]
+            older = [cid for cid in rest if age_h(clusters[cid]) > 3]
+            todo = todo[:pos] + recent + older
         size = config.SUMMARY_BATCH if not on_backup else config.GROQ_SUMMARY_BATCH
         batch, pos = todo[pos:pos + size], pos + size
         if on_backup:

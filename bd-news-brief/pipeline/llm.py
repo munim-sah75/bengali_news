@@ -140,6 +140,10 @@ class Gemini:
                         print(f"  ! Gemini error {status} four times; these stories are retried next run")
                     return None
                 wait = 10 * 2 ** (attempts - 1)  # 10s, 20s, 40s: give a busy server time to recover
+                if attempts == 1 and status:
+                    why = ((data.get("error") or {}).get("message") or "")[:90] if isinstance(data, dict) else ""
+                    if why:
+                        print(f"  ! {model} says: {why}")
                 print(f"  ! Gemini error {status} (busy or down); retrying in {wait}s")
                 time.sleep(wait)
                 continue
@@ -174,6 +178,7 @@ class Groq:
         self.max_calls = config.GROQ_MAX_CALLS_PER_RUN
         self.tokens_in = self.tokens_out = 0
         self.day_tokens = 0          # set from the saved state; tokens used today
+        self.run_tokens = 0          # tokens used in this run
         self.exhausted = False
         self.last_error = False
         self.used_model = None
@@ -183,7 +188,8 @@ class Groq:
     @property
     def available(self):
         return (bool(self.key) and not self.exhausted and self.ok_calls < self.max_calls
-                and self.errors < 4 and self.day_tokens < config.GROQ_DAILY_TOKENS)
+                and self.errors < 4 and self.day_tokens < config.GROQ_DAILY_TOKENS
+                and self.run_tokens < config.GROQ_RUN_TOKENS)
 
     def _post(self, body):
         req = urllib.request.Request(GROQ_API, data=json.dumps(body).encode("utf-8"), method="POST",
@@ -220,11 +226,11 @@ class Groq:
             "messages": [{"role": "system", "content": system2}, {"role": "user", "content": prompt}],
             "temperature": temperature,
             "response_format": {"type": "json_object"},
-            "max_completion_tokens": 3000,
+            "max_completion_tokens": 4000,
         }
         if self.reasoning_param:
             body["reasoning_effort"] = "low"
-        estimate = (len(system2) + len(prompt)) // 2 + 1200  # rough tokens for Bangla text + answer
+        estimate = (len(system2) + len(prompt)) // 2 + 1500  # rough tokens for Bangla text + answer
         attempts = 0
         self.last_error = False
         while self.available:
@@ -235,6 +241,7 @@ class Groq:
                 used = (data.get("usage") or {}).get("total_tokens", estimate)
                 self.recent.append((time.time(), used))
                 self.day_tokens += used
+                self.run_tokens += used
                 self.tokens_in += (data.get("usage") or {}).get("prompt_tokens", 0)
                 self.tokens_out += (data.get("usage") or {}).get("completion_tokens", 0)
                 self.ok_calls += 1

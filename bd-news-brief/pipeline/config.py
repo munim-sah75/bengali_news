@@ -60,10 +60,11 @@ MODEL_DAILY_LIMITS = {
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
 GROQ_DAILY_TOKENS = _int("GROQ_DAILY_TOKENS", 180000)   # safety margin under 200K
 GROQ_TOKENS_PER_MINUTE = _int("GROQ_TOKENS_PER_MINUTE", 7000)  # safety margin under 8K
-GROQ_MAX_CALLS_PER_RUN = _int("GROQ_MAX_CALLS_PER_RUN", 10)
-GROQ_EDITOR_CALLS = 3          # of those, at most this many for the editor
-GROQ_EDITOR_BATCH = 25         # headlines per editor call (small: per-minute token limit)
-GROQ_SUMMARY_BATCH = 1         # stories per brief call
+GROQ_MAX_CALLS_PER_RUN = _int("GROQ_MAX_CALLS_PER_RUN", 12)
+GROQ_RUN_TOKENS = _int("GROQ_RUN_TOKENS", 22000)  # per run, so the free daily 180K covers about 8 runs of an outage
+GROQ_EDITOR_CALLS = 1          # of those, for the editor: it judges the 30 newest headlines
+GROQ_EDITOR_BATCH = 30         # headlines per editor call (small: per-minute token limit)
+GROQ_SUMMARY_BATCH = 3         # stories per brief call (the long instructions are sent once for all three)
 GROQ_EXCERPT_CHARS = 900       # source text per outlet
 GROQ_REWRITE_IMPORTANCE = 6    # briefs from the backup with at least this importance are rewritten by Gemini later
 
