@@ -76,6 +76,18 @@ function el(tag, attrs = {}, text) {
 }
 let data = null, current = "all", sortBy = "latest";
 
+// A photo gets 20 seconds to load, counted from when it scrolls into view (not from page load),
+// so photos further down are never hidden before the reader reaches them.
+const imageWatcher = new IntersectionObserver(entries => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    const img = e.target;
+    imageWatcher.unobserve(img);
+    setTimeout(() => { if (img.isConnected && !img.naturalWidth) img.onerror(); }, 20000);
+  }
+}, {rootMargin: "200px"});
+function watchImage(img) { imageWatcher.observe(img); }
+
 function render() {
   const list = document.getElementById("list");
   list.replaceChildren();
@@ -89,7 +101,7 @@ function render() {
       const img = el("img", {class: "img", src: s.image.url, alt: s.image.caption || s.headline, loading: "lazy", referrerpolicy: "no-referrer"});
       const credit = el("div", {class: "credit"}, s.image.credit);
       img.onerror = () => { img.remove(); credit.remove(); };
-      setTimeout(() => { if (!img.complete || !img.naturalWidth) { img.remove(); credit.remove(); } }, 15000);
+      watchImage(img);
       card.append(img, credit);
     }
     const body = el("div", {class: "body"});
