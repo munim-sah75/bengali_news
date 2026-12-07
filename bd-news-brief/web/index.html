@@ -29,6 +29,11 @@
   .chip { flex: none; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 999px;
           padding: 6px 14px; font: inherit; font-size: 15px; cursor: pointer; }
   .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .sortbar { max-width: 640px; margin: 0 auto; padding: 0 16px 10px; display: flex; gap: 6px; align-items: center;
+             font-size: 13px; color: var(--muted); }
+  .sort { border: none; background: none; color: var(--muted); font: inherit; font-size: 14px; padding: 3px 10px;
+          border-radius: 8px; cursor: pointer; }
+  .sort.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   main { max-width: 640px; margin: 0 auto; padding: 12px 12px 40px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; margin-bottom: 14px; }
   .img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: var(--line); }
@@ -48,6 +53,10 @@
 <header>
   <div class="top"><h1>সার<span>কথা</span></h1><div id="updated"></div></div>
   <nav id="tabs"></nav>
+  <div class="sortbar">সাজানো:
+    <button class="sort on" data-sort="latest">সর্বশেষ</button>
+    <button class="sort" data-sort="top">গুরুত্বপূর্ণ</button>
+  </div>
 </header>
 <main id="list"><div class="empty">খবর লোড হচ্ছে…</div></main>
 <script>
@@ -65,12 +74,14 @@ function el(tag, attrs = {}, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
-let data = null, current = "all";
+let data = null, current = "all", sortBy = "latest";
 
 function render() {
   const list = document.getElementById("list");
   list.replaceChildren();
-  const stories = data.stories.filter(s => current === "all" || s.category === current);
+  const stories = data.stories.filter(s => current === "all" || s.category === current)
+    .sort((a, b) => sortBy === "top" ? b.score - a.score
+                                     : (b.published_at || "").localeCompare(a.published_at || ""));
   if (!stories.length) { list.append(el("div", {class: "empty"}, "এই বিভাগে এখন কোনো খবর নেই।")); return; }
   for (const s of stories) {
     const card = el("article", {class: "card"});
@@ -83,7 +94,7 @@ function render() {
     }
     const body = el("div", {class: "body"});
     const meta = el("div", {class: "meta"});
-    meta.append(el("span", {class: "tag"}, s.category_name), el("span", {}, ago(s.updated_at)));
+    meta.append(el("span", {class: "tag"}, s.category_name), el("span", {}, ago(s.published_at || s.updated_at)));
     if (s.coverage > 1) meta.append(el("span", {}, bn(s.coverage) + "টি সংবাদমাধ্যমে"));
     body.append(meta, el("h2", {}, s.headline), el("p", {}, s.summary));
     const src = el("div", {class: "src"}, "বিস্তারিত: ");
@@ -107,6 +118,12 @@ function tabs() {
     return b;
   }));
 }
+
+document.querySelectorAll(".sort").forEach(b => b.onclick = () => {
+  sortBy = b.dataset.sort;
+  document.querySelectorAll(".sort").forEach(x => x.classList.toggle("on", x === b));
+  if (data) { render(); window.scrollTo({top: 0}); }
+});
 
 fetch("news.json", {cache: "no-store"}).then(r => r.json()).then(d => {
   data = d;
