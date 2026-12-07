@@ -1,5 +1,5 @@
 {
-  "_note": "Bangla news portals to read. 'feeds' is optional: leave it empty and the pipeline finds the RSS feed or Google News sitemap itself (via robots.txt and the homepage), or falls back to the homepage's article links. Set 'enabled' to false to switch a source off.",
+  "_note": "Bangla news portals to read. 'feeds' is optional: leave it empty and the pipeline finds the RSS feed or Google News sitemap itself (via robots.txt and the homepage), or falls back to the homepage's article links. A portal that does not answer is never removed: it is checked again after 6 hours, then daily, then every 3 days, and returns to every run as soon as it works (see source_health in report.json). Set 'enabled' to false to switch a source off by hand.",
   "sources": [
     {"id": "prothomalo", "name": "প্রথম আলো", "homepage": "https://www.prothomalo.com", "feeds": [], "enabled": true},
     {"id": "jugantor", "name": "যুগান্তর", "homepage": "https://www.jugantor.com", "feeds": [], "enabled": true},
@@ -47,6 +47,21 @@
     {"id": "ekusheytv", "name": "একুশে টেলিভিশন", "homepage": "https://www.ekushey-tv.com", "feeds": [], "enabled": true},
     {"id": "deshtv", "name": "দেশ টিভি", "homepage": "https://www.desh.tv", "feeds": [], "enabled": true},
     {"id": "banglavision", "name": "বাংলাভিশন", "homepage": "https://www.banglavision.tv", "feeds": [], "enabled": true},
-    {"id": "maasranga", "name": "মাছরাঙা টেলিভিশন", "homepage": "https://www.maasranga.tv", "feeds": [], "enabled": true}
+    {"id": "maasranga", "name": "মাছরাঙা টেলিভিশন", "homepage": "https://www.maasranga.tv", "feeds": [], "enabled": true},
+    {"id": "dhakatribunebn", "name": "ঢাকা ট্রিবিউন বাংলা", "homepage": "https://bangla.dhakatribune.com", "feeds": [], "enabled": true},
+    {"id": "dailybangladesh", "name": "ডেইলি বাংলাদেশ", "homepage": "https://www.daily-bangladesh.com", "feeds": [], "enabled": true},
+    {"id": "bd24live", "name": "বিডি২৪লাইভ", "homepage": "https://www.bd24live.com", "feeds": [], "enabled": true},
+    {"id": "manobkantha", "name": "মানবকণ্ঠ", "homepage": "https://www.manobkantha.com.bd", "feeds": [], "enabled": true},
+    {"id": "shomoyeralo", "name": "সময়ের আলো", "homepage": "https://www.shomoyeralo.com", "feeds": [], "enabled": true},
+    {"id": "jaijaidin", "name": "যায়যায়দিন", "homepage": "https://www.jaijaidinbd.com", "feeds": [], "enabled": true},
+    {"id": "amadershomoy", "name": "আমাদের সময়", "homepage": "https://www.dainikamadershomoy.com", "feeds": [], "enabled": true},
+    {"id": "dhakatimes", "name": "ঢাকা টাইমস", "homepage": "https://www.dhakatimes24.com", "feeds": [], "enabled": true},
+    {"id": "newsbangla24", "name": "নিউজবাংলা২৪", "homepage": "https://www.newsbangla24.com", "feeds": [], "enabled": true},
+    {"id": "bdjournal", "name": "বিডি জার্নাল", "homepage": "https://www.bd-journal.com", "feeds": [], "enabled": true},
+    {"id": "dhakamail", "name": "ঢাকা মেইল", "homepage": "https://dhakamail.com", "feeds": [], "enabled": true},
+    {"id": "dailysangram", "name": "দৈনিক সংগ্রাম", "homepage": "https://dailysangram.com", "feeds": [], "enabled": true},
+    {"id": "boishakhi", "name": "বৈশাখী টেলিভিশন", "homepage": "https://www.boishakhionline.com", "feeds": [], "enabled": true},
+    {"id": "gtv", "name": "গাজী টিভি", "homepage": "https://www.gtvbd.com", "feeds": [], "enabled": true},
+    {"id": "mytv", "name": "মাইটিভি", "homepage": "https://www.mytvbd.tv", "feeds": [], "enabled": true}
   ]
 }
