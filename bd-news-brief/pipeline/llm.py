@@ -143,6 +143,134 @@ class Gemini:
             return None
         return None
 
+GROQ_API = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def _schema_fields(schema):
+    """Plain description of the fields each item must have (Groq JSON mode needs it in the instructions)."""
+    props = (schema.get("items") or {}).get("properties", {})
+    out = []
+    for name, spec in props.items():
+        kind = spec.get("type", "STRING").lower()
+        if spec.get("enum"):
+            out.append(f'"{name}": one of {", ".join(spec["enum"])}')
+        else:
+            out.append(f'"{name}": {kind}')
+    return "; ".join(out)
+
+
+class Groq:
+    """Emergency backup from another company, used only when every Gemini model is down or used up.
+    Kept inside Groq's free limits: tokens per minute (calls are spaced out) and tokens per day."""
+
+    def __init__(self):
+        self.key = os.environ.get("GROQ_API_KEY", "").strip()
+        self.model = config.GROQ_MODEL
+        self.calls = self.ok_calls = self.errors = 0
+        self.max_calls = config.GROQ_MAX_CALLS_PER_RUN
+        self.tokens_in = self.tokens_out = 0
+        self.day_tokens = 0          # set from the saved state; tokens used today
+        self.exhausted = False
+        self.last_error = False
+        self.used_model = None
+        self.recent = []             # (time, tokens) of the last minute, for pacing
+        self.reasoning_param = True  # "reasoning_effort": low keeps answers fast and token-cheap
+
+    @property
+    def available(self):
+        return (bool(self.key) and not self.exhausted and self.ok_calls < self.max_calls
+                and self.errors < 4 and self.day_tokens < config.GROQ_DAILY_TOKENS)
+
+    def _post(self, body):
+        req = urllib.request.Request(GROQ_API, data=json.dumps(body).encode("utf-8"), method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f"Bearer {self.key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            except ValueError:
+                return e.code, {}
+        except (URLError, TimeoutError, OSError, ValueError) as e:
+            print(f"  ! Groq network error: {e}")
+            return 0, {}
+
+    def _pace(self, need):
+        """Wait so that the tokens sent in any minute stay under Groq's per-minute limit."""
+        while True:
+            now = time.time()
+            self.recent = [(t, n) for t, n in self.recent if now - t < 60]
+            if not self.recent or sum(n for _, n in self.recent) + need <= config.GROQ_TOKENS_PER_MINUTE:
+                return
+            time.sleep(max(1.0, 61 - (now - self.recent[0][0])))
+
+    def json(self, system, prompt, schema, temperature=0.3):
+        system2 = (system + "\n\nReply with JSON only: an object {\"items\": [...]} with one item per input, "
+                   "each item having these fields: " + _schema_fields(schema))
+        body = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": system2}, {"role": "user", "content": prompt}],
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "max_completion_tokens": 3000,
+        }
+        if self.reasoning_param:
+            body["reasoning_effort"] = "low"
+        estimate = (len(system2) + len(prompt)) // 2 + 1200  # rough tokens for Bangla text + answer
+        attempts = 0
+        self.last_error = False
+        while self.available:
+            self._pace(estimate)
+            self.calls += 1
+            status, data = self._post(body)
+            if status == 200:
+                used = (data.get("usage") or {}).get("total_tokens", estimate)
+                self.recent.append((time.time(), used))
+                self.day_tokens += used
+                self.tokens_in += (data.get("usage") or {}).get("prompt_tokens", 0)
+                self.tokens_out += (data.get("usage") or {}).get("completion_tokens", 0)
+                self.ok_calls += 1
+                self.used_model = "groq:" + self.model
+                try:
+                    text = data["choices"][0]["message"]["content"]
+                    obj = json.loads(text)
+                except (KeyError, IndexError, TypeError, ValueError):
+                    print("  ! could not read Groq JSON")
+                    return None
+                return obj.get("items") if isinstance(obj, dict) else obj
+            msg = json.dumps(data)[:300]
+            self.recent.append((time.time(), estimate))
+            if status == 400 and "reasoning" in msg.lower() and self.reasoning_param:
+                self.reasoning_param = False  # model does not take this setting: send without it
+                body.pop("reasoning_effort", None)
+                continue
+            self.errors += 1
+            self.last_error = True
+            attempts += 1
+            low = msg.lower()
+            if status == 429:
+                if "per day" in low or "tpd" in low or "rpd" in low:
+                    print("  ! Groq's free daily limit is used; backup waits until tomorrow")
+                    self.exhausted = True
+                    return None
+                if attempts >= 3:
+                    return None
+                time.sleep(30 * attempts)
+                continue
+            if status in (0, 500, 502, 503, 504) and attempts < 3:
+                time.sleep(10 * attempts)
+                continue
+            if status == 401:
+                print("  ! Groq key was refused; check the GROQ_API_KEY secret")
+                self.exhausted = True
+                return None
+            print(f"  ! Groq error {status}: {msg}")
+            return None
+        return None
+
+
 def _parse(data):
     try:
         parts = data["candidates"][0]["content"]["parts"]

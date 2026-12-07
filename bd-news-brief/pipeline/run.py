@@ -305,7 +305,21 @@ and EXISTING STORIES already in the app. For every NEW item return:
 Return one object per NEW item."""
 
 
-def run_editor(state, ai):
+def gemini_out(ai):
+    """Gemini cannot help any more this run: every model down / used up, or too many failed tries."""
+    return ai.exhausted or getattr(ai, "errors", 0) >= getattr(ai, "max_errors", 10 ** 9)
+
+
+def pick_ai(ai, backup):
+    """Gemini first; the backup (Groq) only when Gemini is out for this run. None = stop AI work."""
+    if not gemini_out(ai):
+        return ai if ai.available else None
+    if backup is not None and backup.available:
+        return backup
+    return None
+
+
+def run_editor(state, ai, backup=None):
     clusters = state["clusters"]
     todo = [cid for cid, c in clusters.items()
             if c.get("importance") is None or coverage(state, c) >= c.get("scored_coverage", 0) + 2]
@@ -330,19 +344,33 @@ def run_editor(state, ai):
 
     merges, scored = [], 0
     editor_cap = max(2, int(ai.max_calls * 0.4))  # keep most of the run's AI answers for writing briefs
-    for batch in chunks(todo, config.EDITOR_BATCH):
-        if not ai.available:
+    pos, announced = 0, False
+    while pos < len(todo):
+        client = pick_ai(ai, backup)
+        if client is None:
             print("  (AI call limit for this run reached; remaining stories wait for the next run)")
             break
-        if getattr(ai, "ok_calls", 0) >= editor_cap:
+        if client is ai and getattr(ai, "ok_calls", 0) >= editor_cap:
             print("  (editor's share of this run's AI calls used; remaining headlines are judged next run)")
             break
+        if client is backup and backup.ok_calls >= config.GROQ_EDITOR_CALLS:
+            break
+        if client is backup and not announced:
+            print("  Gemini is out; emergency backup (Groq) judges the newest headlines")
+            announced = True
+        size = config.EDITOR_BATCH if client is ai else config.GROQ_EDITOR_BATCH
+        batch, pos = todo[pos:pos + size], pos + size
+        ex = elines if client is ai else elines[:60]  # the backup gets a shorter list (per-minute token limit)
         nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
         nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
                   + " / ".join(titles_of(state, clusters[cid])) for nid, cid in nmap.items()]
-        prompt = ("EXISTING STORIES:\n" + ("\n".join(elines) or "(none)")
+        prompt = ("EXISTING STORIES:\n" + ("\n".join(ex) or "(none)")
                   + "\n\nNEW ITEMS:\n" + "\n".join(nlines))
-        result = ai.json(system, prompt, schema, temperature=0.1) or []
+        result = client.json(system, prompt, schema, temperature=0.1)
+        if result is None and client is ai and gemini_out(ai) and backup is not None and backup.available:
+            pos -= size  # Gemini just went out: hand these same headlines to the backup
+            continue
+        result = result or []
         for r in result if isinstance(result, list) else []:
             cid = nmap.get(str(r.get("id", "")).strip())
             if not cid or cid not in clusters:
@@ -451,7 +479,7 @@ def fetch_pages(urls):
         return dict(pool.map(one, urls))
 
 
-def write_briefs(state, ai, sources_by_id, now):
+def write_briefs(state, ai, sources_by_id, now, backup=None):
     clusters, arts = state["clusters"], state["articles"]
 
     def first_time(c):
@@ -465,7 +493,9 @@ def write_briefs(state, ai, sources_by_id, now):
         imp = c.get("importance")
         if imp is not None and imp < 7 and age_h(c) > config.FRESH_HOURS and not c.get("brief"):
             return False  # old news: only the big stories are still worth a new brief
-        old = c.get("brief") and c["brief"].get("v") != BRIEF_VERSION
+        # rewrite: briefs in an old style, and important briefs the emergency backup wrote while Gemini was out
+        old = c.get("brief") and (c["brief"].get("v") != BRIEF_VERSION or (
+            c["brief"].get("by") == "backup" and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
             return False
         cov = coverage(state, c)
@@ -510,17 +540,30 @@ def write_briefs(state, ai, sources_by_id, now):
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
 
-    done = 0
-    for batch in chunks(todo, config.SUMMARY_BATCH):
-        if not ai.available:
+    done = by_backup = 0
+    pos, announced = 0, False
+    while pos < len(todo):
+        client = pick_ai(ai, backup)
+        if client is None:
             print("  (AI call limit for this run reached; remaining briefs wait for the next run)")
             break
+        on_backup = client is backup
+        if on_backup and not announced:
+            print("  Gemini is out; emergency backup (Groq) writes the most important new stories")
+            announced = True
+        size = config.SUMMARY_BATCH if not on_backup else config.GROQ_SUMMARY_BATCH
+        batch, pos = todo[pos:pos + size], pos + size
+        if on_backup:
+            batch = [cid for cid in batch if (clusters[cid].get("brief") or {}).get("by") != "backup"]
+            if not batch:
+                continue  # already has a backup brief; waits for Gemini to rewrite it
+        chars = config.EXCERPT_CHARS if not on_backup else config.GROQ_EXCERPT_CHARS
         smap, blocks = {}, []
         for i, cid in enumerate(batch, 1):
             parts = []
-            for u in picks[cid]:
+            for u in (picks[cid] if not on_backup else picks[cid][:2]):
                 ex = pages.get(u) or {}
-                body = (ex.get("text") or ex.get("description") or "").strip()[:config.EXCERPT_CHARS]
+                body = (ex.get("text") or ex.get("description") or "").strip()[:chars]
                 parts.append(f"Outlet: {sources_by_id[arts[u]['source']]['name']}\n"
                              f"Headline: {arts[u]['title']}\nText: {body or '(headline only)'}")
             if not any("Text: (headline only)" not in p for p in parts) and len(parts) < 2:
@@ -531,9 +574,12 @@ def write_briefs(state, ai, sources_by_id, now):
             blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n" + "\n---\n".join(parts))
         if not blocks:
             continue
-        raw = ai.json(system, "\n\n".join(blocks), schema, temperature=0.3)
-        if raw is None and getattr(ai, "last_error", False):
-            continue  # Gemini trouble, not the stories' fault: they are tried again next run
+        raw = client.json(system, "\n\n".join(blocks), schema, temperature=0.3)
+        if raw is None and not on_backup and gemini_out(ai) and backup is not None and backup.available:
+            pos -= size  # Gemini just went out: hand these same stories to the backup
+            continue
+        if raw is None and getattr(client, "last_error", False):
+            continue  # AI trouble, not the stories' fault: they are tried again next run
         result = raw or []
         got = set()
         for r in result if isinstance(result, list) else []:
@@ -554,14 +600,16 @@ def write_briefs(state, ai, sources_by_id, now):
                 headline = titles_of(state, c, 1)[0]
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
-            c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION}
+            c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
+                          "by": "backup" if on_backup else "gemini"}
+            by_backup += on_backup
             c["summarized_at"] = iso(now)
             c["summarized_coverage"] = coverage(state, c)
             done += 1
         for cid in smap.values():
             if cid not in got:
                 clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
-    print(f"  wrote {done} new briefs")
+    print(f"  wrote {done} new briefs" + (f" ({by_backup} by the emergency backup)" if by_backup else ""))
 
 
 def clean_summary(s):
@@ -751,6 +799,9 @@ def main():
     state["runs"] = state.get("runs", 0) + 1
     report = {"started": iso(now), "sources": {}}
     ai = llm.MockLLM() if args.mock else llm.Gemini()
+    backup = None if args.mock else llm.Groq()
+    if backup is not None and not backup.key:
+        backup = None  # no GROQ_API_KEY secret: no emergency backup
     budget, ai_day = ai_budget(state, now)
     if not args.mock:
         ai.max_calls = budget
@@ -758,6 +809,9 @@ def main():
         today = ", ".join(f"{m.replace('gemini-', '')} {ai_day['models'].get(m, 0)}/{config.model_daily_limit(m)}"
                           for m in config.GEMINI_MODELS if config.model_daily_limit(m) > 0)
         print(f"AI budget this run: {budget} answers (used today: {today})")
+        if backup is not None:
+            backup.day_tokens = ai_day.get("groq_tokens", 0)
+            print(f"Emergency backup (Groq) ready: {backup.day_tokens // 1000}K of {config.GROQ_DAILY_TOKENS // 1000}K tokens used today")
     if not args.mock and not ai.key:
         print("WARNING: GEMINI_API_KEY is not set; collecting only, no briefs this run.")
 
@@ -767,14 +821,16 @@ def main():
     print("2) Grouping same-event headlines")
     group(state, new_urls)
     print("3) AI editor: importance, category, duplicates")
-    run_editor(state, ai)
+    run_editor(state, ai, backup)
     print("4) AI briefs")
-    write_briefs(state, ai, sources_by_id, now)
+    write_briefs(state, ai, sources_by_id, now, backup)
     verify_images(state)
     backfill_images(state, now)
     verify_images(state)
     print("5) Writing output")
     ai_day["calls"] += ai.calls
+    if backup is not None:
+        ai_day["groq_tokens"] = backup.day_tokens
     out = build_output(state, sources_by_id, now)
 
     os.makedirs(args.out, exist_ok=True)
@@ -802,7 +858,9 @@ def main():
     web = os.path.join(config.ROOT, "web", "index.html")
     if os.path.exists(web):
         shutil.copy(web, os.path.join(args.out, "index.html"))
-    by = ", ".join(f"{m.replace('gemini-', '')}: {n}" for m, n in getattr(ai, "answered_by", {}).items()) or ai.used_model
+    by = ", ".join(f"{m.replace('gemini-', '')}: {n}" for m, n in getattr(ai, "answered_by", {}).items()) or "Gemini: 0"
+    if backup is not None and backup.ok_calls:
+        by = f"{by}, Groq backup: {backup.ok_calls}"
     print(f"Done: {out['count']} stories in feed | AI answers {getattr(ai, 'ok_calls', ai.calls)}, failed tries {getattr(ai, 'errors', 0)} ({by}) | "
           f"tokens in/out {ai.tokens_in}/{ai.tokens_out}")
 

@@ -55,6 +55,19 @@ MODEL_DAILY_LIMITS = {
 }
 
 
+# Emergency backup from another company (Groq), used only when every Gemini model is down or used up.
+# Free plan for openai/gpt-oss-120b: 1,000 requests/day, 200K tokens/day, 8K tokens/minute.
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
+GROQ_DAILY_TOKENS = _int("GROQ_DAILY_TOKENS", 180000)   # safety margin under 200K
+GROQ_TOKENS_PER_MINUTE = _int("GROQ_TOKENS_PER_MINUTE", 7000)  # safety margin under 8K
+GROQ_MAX_CALLS_PER_RUN = _int("GROQ_MAX_CALLS_PER_RUN", 10)
+GROQ_EDITOR_CALLS = 3          # of those, at most this many for the editor
+GROQ_EDITOR_BATCH = 25         # headlines per editor call (small: per-minute token limit)
+GROQ_SUMMARY_BATCH = 1         # stories per brief call
+GROQ_EXCERPT_CHARS = 900       # source text per outlet
+GROQ_REWRITE_IMPORTANCE = 6    # briefs from the backup with at least this importance are rewritten by Gemini later
+
+
 def model_daily_limit(model):
     return MODEL_DAILY_LIMITS.get(model, DAILY_AI_CALLS)
 RUNS_PER_HOUR = _int("RUNS_PER_HOUR", 2)       # how often the timer runs (2 = every 30 minutes)
