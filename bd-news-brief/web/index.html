@@ -108,6 +108,7 @@ function render() {
     const meta = el("div", {class: "meta"});
     meta.append(el("span", {class: "tag"}, s.category_name), el("span", {}, ago(s.published_at || s.updated_at)));
     if (s.coverage > 1) meta.append(el("span", {}, bn(s.coverage) + "টি সংবাদমাধ্যমে"));
+    if (SHOW_AI && s.ai) meta.append(el("span", {class: "tag"}, "AI: " + (AI_NAMES[s.ai] || s.ai)));
     body.append(meta, el("h2", {}, s.headline), el("p", {}, s.summary));
     const src = el("div", {class: "src"}, "বিস্তারিত: ");
     s.sources.forEach((x, i) => {
@@ -119,6 +120,10 @@ function render() {
     list.append(card);
   }
 }
+
+// Add ?ai to the page address to see which AI wrote each brief (for checking quality; visitors don't see it).
+const SHOW_AI = new URLSearchParams(location.search).has("ai");
+const AI_NAMES = {gemini: "Gemini", gemma: "Gemma", mistral: "Mistral", backup: "Groq"};
 
 function tabs() {
   const nav = document.getElementById("tabs");
