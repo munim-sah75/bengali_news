@@ -29,7 +29,7 @@ def _meta(page):
 def _walk(obj, found):
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in ("articleBody", "headline", "articleSection", "image") and k not in found and v:
+            if k in ("articleBody", "headline", "articleSection", "image", "datePublished") and k not in found and v:
                 found[k] = v
             _walk(v, found)
     elif isinstance(obj, list):
@@ -96,9 +96,9 @@ def _clean_text(text):
 
 
 def extract(page):
-    """Return dict(title, image, description, text, section). Empty strings when missing."""
+    """Return dict(title, image, description, text, section, published). Empty strings when missing."""
     if not page:
-        return dict(title="", image="", description="", text="", section="")
+        return dict(title="", image="", description="", text="", section="", published="")
     meta = _meta(page)
     ld = _ldjson(page)
 
@@ -125,4 +125,6 @@ def extract(page):
         description=meta.get("og:description") or meta.get("description", ""),
         text=_clean_text(text),
         section=meta.get("article:section") or ld.get("articleSection", ""),
+        published=meta.get("article:published_time") or meta.get("datepublished")
+        or (ld.get("datePublished") if isinstance(ld.get("datePublished"), str) else "") or "",
     )

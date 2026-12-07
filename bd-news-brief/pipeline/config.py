@@ -43,11 +43,13 @@ WIDE_COVERAGE = _int("WIDE_COVERAGE", 3)            # this many outlets = widely
 CATEGORY_MIN = _int("CATEGORY_MIN", 8)
 
 # AI cost controls (per run).
-MAX_LLM_CALLS_PER_RUN = _int("MAX_LLM_CALLS_PER_RUN", 24)
+MAX_LLM_CALLS_PER_RUN = _int("MAX_LLM_CALLS_PER_RUN", 30)
 MAX_EDITOR_ITEMS_PER_RUN = _int("MAX_EDITOR_ITEMS_PER_RUN", 500)
 EDITOR_BATCH = _int("EDITOR_BATCH", 100)
-MAX_SUMMARIES_PER_RUN = _int("MAX_SUMMARIES_PER_RUN", 72)
-SUMMARY_BATCH = _int("SUMMARY_BATCH", 8)
+MAX_SUMMARIES_PER_RUN = _int("MAX_SUMMARIES_PER_RUN", 120)
+SUMMARY_BATCH = _int("SUMMARY_BATCH", 10)
+# Stories older than this (hours since first report) only get a brief if importance >= 7.
+FRESH_HOURS = _int("FRESH_HOURS", 18)
 SOURCES_PER_STORY = _int("SOURCES_PER_STORY", 3)
 EXCERPT_CHARS = _int("EXCERPT_CHARS", 1500)
 

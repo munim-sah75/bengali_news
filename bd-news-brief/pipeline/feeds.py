@@ -117,13 +117,15 @@ def parse_feed(text):
                 title = _text(news, "title")
                 pub = parse_date(_text(news, "publication_date"))
                 kw = _text(news, "keywords")
+            lastmod_only = pub is None
             pub = pub or parse_date(_text(u, "lastmod"))
             img, cap = "", ""
             im = _child(u, "image")
             if im is not None:
                 img, cap = _text(im, "loc"), _text(im, "caption") or _text(im, "title")
             items.append(dict(url=loc, title=html.unescape(title), published=pub, image=img,
-                              image_caption=html.unescape(cap), keywords=html.unescape(kw), description=""))
+                              image_caption=html.unescape(cap), keywords=html.unescape(kw), description="",
+                              lastmod_only=lastmod_only))
         return items, []
 
     if kind == "rss" or kind == "rdf":

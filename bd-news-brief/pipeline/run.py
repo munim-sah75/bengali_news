@@ -163,6 +163,7 @@ def collect(sources, state, now, report):
             pub = it["published"] or now
             if pub.timestamp() < cutoff or pub.timestamp() > now.timestamp() + 3600:
                 continue
+            it["dated"] = it["published"] is not None and not it.get("lastmod_only")
             it["published"] = pub
             keep.append(it)
         keep.sort(key=lambda i: i["published"], reverse=True)
@@ -187,7 +188,7 @@ def collect(sources, state, now, report):
                     state["articles"][it["url"]] = {
                         "source": src["id"], "title": it["title"], "published": iso(it["published"]),
                         "first_seen": iso(now), "image": https(it["image"], it["url"]), "image_caption": it["image_caption"],
-                        "section": feeds.section_from_url(it["url"]), "cluster": None,
+                        "section": feeds.section_from_url(it["url"]), "cluster": None, "dated": it["dated"],
                     }
                     new_urls.append(it["url"])
                     added += 1
@@ -399,6 +400,16 @@ def build_excerpts(state, cid, sources_by_id):
     return picked
 
 
+def apply_page_date(article, ex, now):
+    """An article without a feed date takes the publish time printed on its own page."""
+    if article.get("dated", True) or not ex.get("published"):
+        return
+    d = feeds.parse_date(ex["published"])
+    if d and d.timestamp() <= now.timestamp() + 3600:
+        article["published"] = iso(d)
+        article["dated"] = True
+
+
 def fetch_pages(urls):
     def one(u):
         status, page = net.fetch(u)
@@ -412,8 +423,17 @@ def fetch_pages(urls):
 def write_briefs(state, ai, sources_by_id, now):
     clusters, arts = state["clusters"], state["articles"]
 
+    def first_time(c):
+        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
+        return min(parse_iso(arts[u]["published"]) for u in dated)
+
+    def age_h(c):
+        return (now - first_time(c)).total_seconds() / 3600
+
     def eligible(c):
         imp = c.get("importance")
+        if imp is not None and imp < 7 and age_h(c) > config.FRESH_HOURS and not c.get("brief"):
+            return False  # old news: only the big stories are still worth a new brief
         old = c.get("brief") and c["brief"].get("v") != BRIEF_VERSION
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
             return False
@@ -421,7 +441,10 @@ def write_briefs(state, ai, sources_by_id, now):
         return imp >= config.MIN_IMPORTANCE or (cov >= config.WIDE_COVERAGE and imp >= config.MIN_IMPORTANCE_IF_WIDELY_COVERED)
 
     def rank(cid):
-        return clusters[cid]["importance"] * 2 + coverage(state, clusters[cid])
+        # importance and outlet count, plus a bonus for fresh news so new stories are never stuck behind old ones
+        c = clusters[cid]
+        fresh = max(0.0, 10 - age_h(c))  # up to +10 for news from the last hours
+        return c["importance"] * 2 + min(coverage(state, c), 6) + fresh
 
     main = sorted((cid for cid, c in clusters.items() if eligible(c)), key=rank, reverse=True)
     # make sure every category tab has stories: top up thin categories with their best remaining news
@@ -434,7 +457,8 @@ def write_briefs(state, ai, sources_by_id, now):
             continue
         pool = [cid for cid, c in clusters.items()
                 if c.get("category") == cat and cid not in picked and not c.get("brief")
-                and (c.get("importance") or 0) >= 3 and c.get("brief_failed", 0) < 2]
+                and (c.get("importance") or 0) >= 3 and c.get("brief_failed", 0) < 2
+                and age_h(c) <= config.FRESH_HOURS]
         pool.sort(key=rank, reverse=True)
         extra += pool[:need]
     todo = (extra[:config.MAX_SUMMARIES_PER_RUN // 3] + main)[:config.MAX_SUMMARIES_PER_RUN]
@@ -446,6 +470,7 @@ def write_briefs(state, ai, sources_by_id, now):
     pages = fetch_pages([u for us in picks.values() for u in us])
     for u, ex in pages.items():
         mark_tried(arts[u], ex["status"])
+        apply_page_date(arts[u], ex, now)
         if ex["image"] and not arts[u].get("image"):
             arts[u]["image"] = https(ex["image"], u)
 
@@ -551,7 +576,7 @@ def verify_images(state, limit=80):
     print(f"  checked {len(todo)} photo links, {bad} did not load")
 
 
-def backfill_images(state, limit=60):
+def backfill_images(state, now, limit=60):
     """Briefs without a working photo: look at the other outlets' pages for one (a few per run)."""
     arts, jobs = state["articles"], []
     for c in state["clusters"].values():
@@ -565,6 +590,7 @@ def backfill_images(state, limit=60):
     found = 0
     for u, ex in fetch_pages(jobs).items():
         mark_tried(arts[u], ex["status"])
+        apply_page_date(arts[u], ex, now)
         img = https(ex["image"], u)
         if img:
             arts[u]["image"] = img
@@ -592,7 +618,9 @@ def build_output(state, sources_by_id, now):
         if not c.get("brief"):
             continue
         primary, image = pick_image(state, c, sources_by_id)
-        times = sorted(parse_iso(arts[u]["published"]) for u in c["articles"])
+        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
+        times = sorted(parse_iso(arts[u]["published"]) for u in dated)
+        last = max(parse_iso(arts[u]["published"]) for u in c["articles"])
         srcs, seen = [], set()
         for u in ([primary] if primary else []) + sorted(c["articles"], key=lambda u: arts[u]["published"]):
             s = arts[u]["source"]
@@ -600,7 +628,7 @@ def build_output(state, sources_by_id, now):
                 continue
             seen.add(s)
             srcs.append({"name": sources_by_id.get(s, {}).get("name", s), "url": u, "title": arts[u]["title"]})
-        age_h = (now - times[-1]).total_seconds() / 3600
+        age_h = (now - times[0]).total_seconds() / 3600
         cov = len(seen)
         score = round((c.get("importance") or 1) * 10 + min(cov, 8) * 4 - age_h * 1.5, 1)
         cat = c.get("category") if c.get("category") in CAT_NAMES else "others"
@@ -613,18 +641,18 @@ def build_output(state, sources_by_id, now):
             "importance": c.get("importance"),
             "coverage": cov,
             "published_at": iso(times[0]),
-            "updated_at": iso(times[-1]),
+            "updated_at": iso(last),
             "score": score,
             "image": image,
             "sources": srcs,
         })
-    stories.sort(key=lambda s: s["score"], reverse=True)
+    stories.sort(key=lambda s: s["published_at"], reverse=True)  # newest first; apps can re-sort by "score"
     return {
         "version": 1,
         "generated_at": iso(now),
         "categories": [{"id": k, "name": v} for k, v in config.CATEGORIES],
-        "count": len(stories[:300]),
-        "stories": stories[:300],
+        "count": len(stories[:400]),
+        "stories": stories[:400],
     }
 
 
@@ -664,7 +692,7 @@ def main():
     print("4) AI briefs")
     write_briefs(state, ai, sources_by_id, now)
     verify_images(state)
-    backfill_images(state)
+    backfill_images(state, now)
     verify_images(state)
     print("5) Writing output")
     out = build_output(state, sources_by_id, now)
