@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>সংক্ষেপে খবর</title>
+<title>সারকথা</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -46,7 +46,7 @@
 </head>
 <body>
 <header>
-  <div class="top"><h1>সংক্ষেপে <span>খবর</span></h1><div id="updated"></div></div>
+  <div class="top"><h1>সার<span>কথা</span></h1><div id="updated"></div></div>
   <nav id="tabs"></nav>
 </header>
 <main id="list"><div class="empty">খবর লোড হচ্ছে…</div></main>
@@ -78,6 +78,7 @@ function render() {
       const img = el("img", {class: "img", src: s.image.url, alt: s.image.caption || s.headline, loading: "lazy", referrerpolicy: "no-referrer"});
       const credit = el("div", {class: "credit"}, s.image.credit);
       img.onerror = () => { img.remove(); credit.remove(); };
+      setTimeout(() => { if (!img.complete || !img.naturalWidth) { img.remove(); credit.remove(); } }, 15000);
       card.append(img, credit);
     }
     const body = el("div", {class: "body"});
