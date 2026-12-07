@@ -23,6 +23,7 @@ class Gemini:
         self.tokens_in = 0
         self.tokens_out = 0
         self.errors = 0          # calls that came back with an error
+        self.down = set()        # models that kept failing in this run: later batches skip them
         self.last_error = False  # True when the last request failed because of Gemini trouble
 
     @property
@@ -57,9 +58,13 @@ class Gemini:
             },
         }
         attempts = 0
+        # which model in the list: 0 = main model, then the backups (skipping any that failed earlier this run)
+        idx = next((i for i, m in enumerate(self.models) if m not in self.down), len(self.models) - 1)
         self.last_error = False
         while self.available:
-            model = self.models[0]
+            if idx >= len(self.models):
+                return None
+            model = self.models[idx]
             self.calls += 1
             status, data = self._post(model, body)
             if status == 200:
@@ -72,7 +77,7 @@ class Gemini:
             msg = json.dumps(data)[:300]
             if status == 404 or (status == 400 and "model" in msg.lower() and "not" in msg.lower()):
                 print(f"  ! model {model} not available, trying next")
-                self.models.pop(0)
+                self.models.pop(idx)
                 continue
             self.errors += 1
             self.last_error = True
@@ -88,6 +93,13 @@ class Gemini:
                 continue
             if status in (0, 500, 502, 503, 504):
                 if attempts >= 4:
+                    if idx + 1 < len(self.models):
+                        # main model keeps failing (Google outage): let the backup model do this batch
+                        self.down.add(model)
+                        idx += 1
+                        attempts = 2  # backup gets 2 tries
+                        print(f"  ! {model} keeps failing; using backup model {self.models[idx]} for this batch")
+                        continue
                     print(f"  ! Gemini error {status} four times; these stories are retried next run")
                     return None
                 wait = 10 * 2 ** (attempts - 1)  # 10s, 20s, 40s: give a busy server time to recover
