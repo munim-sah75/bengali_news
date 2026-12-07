@@ -559,11 +559,15 @@ def mark_tried(article, status):
         article["img_tried"] = True
 
 
+IMAGE_CHECK = 2  # version of the photo check; photos judged by an older, stricter check are judged again
+
+
 def usable_image(article):
-    return article.get("image") and article.get("image_ok") is not False
+    rejected = article.get("image_ok") is False and article.get("image_check") == IMAGE_CHECK
+    return bool(article.get("image")) and not rejected
 
 
-def verify_images(state, limit=80):
+def verify_images(state, limit=120):
     """Check unverified photo links of stories in the feed; dead or blocked links are dropped."""
     arts, todo = state["articles"], []
     for c in state["clusters"].values():
@@ -571,7 +575,7 @@ def verify_images(state, limit=80):
             continue
         for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
             a = arts[u]
-            if a.get("image") and "image_ok" not in a:
+            if a.get("image") and a.get("image_check") != IMAGE_CHECK:
                 todo.append(u)
                 break  # the first candidate is enough; if it fails the next one is checked next time
             if usable_image(a):
@@ -584,6 +588,7 @@ def verify_images(state, limit=80):
     bad = 0
     for u, ok in results:
         arts[u]["image_ok"] = ok
+        arts[u]["image_check"] = IMAGE_CHECK
         bad += not ok
     print(f"  checked {len(todo)} photo links, {bad} did not load")
 
@@ -607,6 +612,7 @@ def backfill_images(state, now, limit=60):
         if img:
             arts[u]["image"] = img
             arts[u].pop("image_ok", None)
+            arts[u].pop("image_check", None)
             found += 1
     print(f"  looked for missing photos on {len(jobs)} pages, found {found}")
 

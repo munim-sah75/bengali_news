@@ -91,8 +91,9 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
 
 
 def image_ok(url):
-    """True if the photo link really returns an image (catches dead links and sites that block outside use).
-    Unknown (robots-blocked or network trouble) counts as OK so we never drop a photo without proof."""
+    """False only when the photo link is surely broken: the file is gone (404/410) or the link returns
+    something that is not an image. Anything uncertain (a server that refuses bots but serves readers,
+    network trouble) counts as OK; the web page and the app hide a photo that really fails to load."""
     if os.environ.get("FIXTURE_DIR"):
         return "broken" not in url
     if not allowed(url):
@@ -105,15 +106,14 @@ def image_ok(url):
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
-        req = urllib.request.Request(ascii_url(url), headers={
-            "User-Agent": config.USER_AGENT, "Accept": "image/*", "Range": "bytes=0-2047"})
+        req = urllib.request.Request(ascii_url(url), headers={"User-Agent": config.USER_AGENT, "Accept": "image/*"})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
                 ctype = r.headers.get("Content-Type", "").lower()
                 r.read(2048)
-                return ctype.startswith("image/")
+                return ctype.startswith(("image/", "application/octet-stream")) or not ctype
         except HTTPError as e:
-            return e.code not in (401, 403, 404, 410)
+            return e.code not in (404, 410)
         except (URLError, TimeoutError, OSError, ValueError):
             return True
 
