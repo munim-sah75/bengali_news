@@ -1,869 +1,343 @@
-"""One run of the news pipeline:
-
-  collect new articles -> group same-event headlines -> AI editor picks what matters
-  -> AI writes Bangla briefs -> write news.json (+ state.json for the next run)
-
-Usage:
-  python -m pipeline.run --out site                 # normal run (needs GEMINI_API_KEY)
-  python -m pipeline.run --discover                 # only check which sources work
-  python -m pipeline.run --out site --mock          # offline test with fake AI
-"""
-import argparse
-import hashlib
-import html
+"""Gemini API client (plain REST, no SDK) with a per-run call budget, model fallback and
+a mock mode for offline tests (LLM_MOCK=1)."""
 import json
-import math
-import urllib.parse
 import os
-import shutil
-import sys
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+import re
+import time
+import urllib.request
+from urllib.error import HTTPError, URLError
 
-from . import config, extract, feeds, llm, net, textsim
+from . import config
 
-STATE_VERSION = 1
-BRIEF_VERSION = 2  # bump to rewrite existing briefs in the new style
-CAT_NAMES = dict(config.CATEGORIES)
-BN_RANGE = ("ঀ", "৿")
+API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
-# ---------------------------------------------------------------- helpers
-def now_utc():
-    return datetime.now(timezone.utc)
+class Gemini:
+    """Uses the models in order: the main model first, then the backups. Each model has its own free daily
+    allowance; a model whose allowance is used up today, or that keeps failing this run, is skipped."""
 
+    def __init__(self):
+        self.key = os.environ.get("GEMINI_API_KEY", "").strip()
+        self.models = list(config.GEMINI_MODELS)
+        self.calls = 0
+        self.max_calls = config.MAX_LLM_CALLS_PER_RUN
+        self.exhausted = False
+        self.used_model = None
+        self.tokens_in = 0
+        self.tokens_out = 0
+        self.errors = 0          # calls that came back with an error
+        self.ok_calls = 0        # calls that came back with an answer (the per-run limit counts these)
+        self.max_errors = 12     # failed tries allowed per run, so an unstable Gemini cannot stall a run
+        self.down = set()        # models that kept failing in this run: later batches skip them
+        self.last_error = False  # True when the last request failed because of Gemini trouble
+        self.day_counts = {}     # model -> requests sent today (shared with the saved state)
+        self.answered_by = {}    # model -> answers this run (for the log)
+        self.quick = False       # True when Gemini was down in a recent run: fewer retries, less waiting
+        self.all_down = False    # True when every model failed in this run
 
-def iso(d):
-    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if d else None
+    def usable(self, model):
+        limit = config.model_daily_limit(model)
+        return model not in self.down and self.day_counts.get(model, 0) < limit
 
+    def _first_usable(self, start=0):
+        return next((i for i in range(start, len(self.models)) if self.usable(self.models[i])), None)
 
-def parse_iso(s):
-    return feeds.parse_date(s) if s else None
+    @property
+    def available(self):
+        return (bool(self.key) and not self.exhausted and self._first_usable() is not None
+                and self.ok_calls < self.max_calls and self.errors < self.max_errors)
 
-
-def short_id(text):
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
-
-
-def chunks(seq, n):
-    for i in range(0, len(seq), n):
-        yield seq[i:i + n]
-
-
-def has_bangla(s):
-    return any(BN_RANGE[0] <= ch <= BN_RANGE[1] for ch in s or "")
-
-
-def skip_url(url):
-    low = url.lower()
-    return any(p in low for p in config.SKIP_URL_PATTERNS)
-
-
-def https(url, base=None):
-    """Absolute https image URL, or "" if unusable. Relative paths are resolved against the article URL."""
-    if not url:
-        return ""
-    url = html.unescape(url.strip())
-    if base and not url.startswith(("http://", "https://", "//", "data:")):
-        url = urllib.parse.urljoin(base, url)
-    if url.startswith("//"):
-        return "https:" + url
-    if url.startswith("http://"):
-        return "https://" + url[7:]
-    return url if url.startswith("https://") else ""
-
-
-# ---------------------------------------------------------------- state
-def empty_state():
-    return {"version": STATE_VERSION, "articles": {}, "clusters": {}, "feeds": {}, "runs": 0}
-
-
-def load_state(args):
-    if args.state_in:
-        if os.path.exists(args.state_in):
-            with open(args.state_in, encoding="utf-8") as f:
-                return json.load(f)
-        return empty_state()
-    url = os.environ.get("STATE_URL", "").strip()
-    if not url:
-        return empty_state()
-    status, text = net.fetch(url, check_robots=False)
-    if status == 200:
+    def _post(self, model, body):
+        req = urllib.request.Request(
+            API.format(model=model), data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.key,
+                     "User-Agent": "Sarkotha-NewsBrief/1.0"})
         try:
-            st = json.loads(text)
-            if st.get("version") == STATE_VERSION:
-                return st
-        except ValueError:
-            pass
-        print("Previous state unreadable; starting fresh.")
-        return empty_state()
-    if status == 404:
-        print("No previous state found (first run).")
-        return empty_state()
-    sys.exit(f"Could not load previous state from {url} (HTTP {status}); stopping so good data is not replaced.")
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            except ValueError:
+                return e.code, {}
+        except (URLError, TimeoutError, OSError, ValueError) as e:
+            print(f"  ! Gemini network error: {e}")
+            return 0, {}
 
+    def _switch(self, idx, why):
+        """Move to the next usable backup model; returns its index or None."""
+        nxt = self._first_usable(idx + 1)
+        if nxt is not None:
+            print(f"  ! {self.models[idx]} {why}; using backup model {self.models[nxt]}")
+        return nxt
 
-def prune(state, now):
-    cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
-    arts = state["articles"]
-    seen = state.setdefault("seen", {})
-    for u, a in arts.items():
-        seen.setdefault(u, a.get("first_seen") or iso(now))
-    week = now.timestamp() - 7 * 86400
-    for u in [u for u, t in seen.items() if (parse_iso(t) or now).timestamp() < week]:
-        del seen[u]
-    for u in [u for u, a in arts.items() if (parse_iso(a.get("published")) or now).timestamp() < cutoff]:
-        del arts[u]
-    for cid in list(state["clusters"]):
-        c = state["clusters"][cid]
-        c["articles"] = [u for u in c["articles"] if u in arts]
-        if not c["articles"]:
-            del state["clusters"][cid]
-
-
-def coverage(state, c):
-    return len({state["articles"][u]["source"] for u in c["articles"]})
-
-
-# ---------------------------------------------------------------- 1. collect
-def collect(sources, state, now, report):
-    first_run = not state["articles"]
-    window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
-    cutoff = now.timestamp() - window * 3600
-
-    def work(src):
-        info = dict(state["feeds"].get(src["id"], {}))
-        nxt = parse_iso(info.get("next_check"))
-        if nxt and now < nxt:
-            return src, info, [], ["(paused)"]  # not answering lately: checked again at next_check
-        urls = src.get("feeds") or info.get("urls") or []
-        checked = parse_iso(info.get("checked_at"))
-        age = (now - checked).total_seconds() if checked else 10 ** 9
-        # look again daily; sites with nothing found are retried every 6 hours, failing feeds after 3 empty runs
-        stale = age > 86400 or (not urls and age > 6 * 3600) or (urls and info.get("empty_runs", 0) >= 3)
-        notes = []
-        if not src.get("feeds") and stale:
-            urls, notes = feeds.discover(src)
-            info = {"urls": urls, "checked_at": iso(now), "empty_runs": 0}
-        if src.get("feeds"):
-            info["urls"] = list(src["feeds"])
-        items = []
-        for u in urls:
-            items += feeds.read_feed(u)
-        # keep recent, unique, newsy items
-        home_path = urllib.parse.urlsplit(src["homepage"]).path.rstrip("/")
-        seen, keep = set(), []
-        for it in items:
-            if it["url"] in seen or skip_url(it["url"]):
+    def json(self, system, prompt, schema, temperature=0.3):
+        """Ask for JSON matching `schema`. Returns parsed JSON or None."""
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": temperature,
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+            },
+        }
+        attempts = 0
+        idx = self._first_usable()
+        self.last_error = False
+        while self.available and idx is not None:
+            model = self.models[idx]
+            self.calls += 1
+            self.day_counts[model] = self.day_counts.get(model, 0) + 1
+            status, data = self._post(model, body)
+            if status == 200:
+                self.ok_calls += 1
+                self.last_error = False
+                self.used_model = model
+                self.answered_by[model] = self.answered_by.get(model, 0) + 1
+                usage = data.get("usageMetadata", {})
+                self.tokens_in += usage.get("promptTokenCount", 0)
+                self.tokens_out += usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+                return _parse(data)
+            msg = json.dumps(data)[:300]
+            if status == 404 or (status == 400 and "model" in msg.lower() and "not" in msg.lower()):
+                print(f"  ! model {model} not available, trying next")
+                self.down.add(model)
+                idx = self._first_usable(idx + 1)
+                attempts = 0
                 continue
-            if home_path and not urllib.parse.urlsplit(it["url"]).path.startswith(home_path):
-                continue  # e.g. only /bengali on bbc.com
-            if it["title"] and not has_bangla(it["title"]):
-                continue  # English editions
-            if it["published"] is None and it["url"] in state.get("seen", {}) and it["url"] not in state["articles"]:
-                continue  # undated homepage link we already handled earlier
-            seen.add(it["url"])
-            pub = it["published"] or now
-            if pub.timestamp() < cutoff or pub.timestamp() > now.timestamp() + 3600:
+            self.errors += 1
+            self.last_error = True
+            attempts += 1
+            if status == 429:
+                low = msg.lower()
+                if "per day" in low or "perday" in low or "daily" in low or attempts >= 3:
+                    # this model's free allowance is used up for today: the next model has its own allowance
+                    self.day_counts[model] = max(self.day_counts.get(model, 0), config.model_daily_limit(model))
+                    idx = self._switch(idx, "has used its free daily allowance")
+                    attempts = 0
+                    if idx is None:
+                        print("  ! every model's free daily allowance is used; AI work waits until 2 PM (Bangladesh)")
+                        self.exhausted = True
+                        return None
+                    continue
+                wait = 30 * attempts  # too many requests per minute: slow down
+                print(f"  ! Gemini says too many requests; waiting {wait}s")
+                time.sleep(wait)
                 continue
-            it["dated"] = it["published"] is not None and not it.get("lastmod_only")
-            it["published"] = pub
-            keep.append(it)
-        keep.sort(key=lambda i: i["published"], reverse=True)
-        keep = keep[:config.MAX_ITEMS_PER_SOURCE]
-        # fill missing titles from the page (some sitemaps have no headline)
-        missing = [i for i in keep if not i["title"] and i["url"] not in state["articles"]][:25]
-        for it in missing:
-            ex = extract.extract(net.get(it["url"]))
-            it["title"], it["image"] = ex["title"], it["image"] or ex["image"]
-        keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
-        info["empty_runs"] = 0 if keep else info.get("empty_runs", 0) + 1
-        if keep:
-            # working: back to every run
-            info["last_ok"] = iso(now)
-            for k in ("down_since", "next_check"):
-                info.pop(k, None)
-        else:
-            # not working: check again after 6 h on the first day, then daily, then every 3 days
-            info.setdefault("down_since", iso(now))
-            down_h = (now - parse_iso(info["down_since"])).total_seconds() / 3600
-            wait = 6 if down_h < 24 else 24 if down_h < 72 else 72
-            info["next_check"] = iso(now + timedelta(hours=wait))
-        if notes:
-            info["notes"] = notes
-        elif not keep and urls:
-            probe = [u[len(feeds.HOMEPAGE):] if u.startswith(feeds.HOMEPAGE) else u for u in urls[:2]]
-            st = [net.fetch(u)[0] for u in probe]
-            info["notes"] = [f"feed gave no recent news: {u} " + ("blocked by robots.txt" if s == -1 else f"HTTP {s}")
-                             for u, s in zip(urls, st)]
-        elif keep:
-            info.pop("notes", None)
-        return src, info, keep, notes
+            if status in (0, 500, 502, 503, 504):
+                if attempts >= 4 or (self.quick and attempts >= 2):
+                    self.down.add(model)
+                    nxt = self._switch(idx, "keeps failing")
+                    if nxt is not None:
+                        idx, attempts = nxt, 3  # backup gets 1 try: if the main model is down, backups usually are too
+                        continue
+                    if self._first_usable() is None:
+                        print("  ! Gemini is down for every model right now; AI work waits for the next run")
+                        self.exhausted = True
+                        self.all_down = True
+                    else:
+                        print(f"  ! Gemini error {status} four times; these stories are retried next run")
+                    return None
+                wait = 10 * 2 ** (attempts - 1)  # 10s, 20s, 40s: give a busy server time to recover
+                print(f"  ! Gemini error {status} (busy or down); retrying in {wait}s")
+                time.sleep(wait)
+                continue
+            print(f"  ! Gemini error {status}: {msg}")
+            return None
+        return None
 
-    new_urls = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for src, info, items, notes in pool.map(work, sources):
-            state["feeds"][src["id"]] = info
-            added = 0
-            for it in items:
-                a = state["articles"].get(it["url"])
-                if a is None:
-                    state["articles"][it["url"]] = {
-                        "source": src["id"], "title": it["title"], "published": iso(it["published"]),
-                        "first_seen": iso(now), "image": https(it["image"], it["url"]), "image_caption": it["image_caption"],
-                        "section": feeds.section_from_url(it["url"]), "cluster": None, "dated": it["dated"],
-                    }
-                    new_urls.append(it["url"])
-                    added += 1
-                elif not a.get("image") and it["image"]:
-                    a["image"] = https(it["image"], it["url"])
-            report["sources"][src["id"]] = {"feeds": info.get("urls", []), "items": len(items), "new": added,
-                                            "discovery": info.get("notes", [])}
-            if notes == ["(paused)"]:
-                print(f"  {src['id']:<14} not answering lately; next check {info.get('next_check', '')[11:16]} UTC")
-            else:
-                print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
-    return new_urls
+GROQ_API = "https://api.groq.com/openai/v1/chat/completions"
 
 
-# ---------------------------------------------------------------- 2. group
-def group(state, new_urls):
-    arts, clusters = state["articles"], state["clusters"]
-    idx = textsim.Index([a["title"] for a in arts.values()])
-    cents = {}
-    for cid, c in clusters.items():
-        cen = {}
-        for u in c["articles"]:
-            textsim.add_into(cen, idx.vec(arts[u]["title"]))
-        cents[cid] = textsim.normalized(cen)
-
-    def latest(c):
-        return max(parse_iso(arts[u]["published"]).timestamp() for u in c["articles"])
-
-    made = joined = 0
-    for u in sorted(new_urls, key=lambda u: arts[u]["published"]):
-        a = arts[u]
-        v = idx.vec(a["title"])
-        t = parse_iso(a["published"]).timestamp()
-        best, best_s = None, 0.0
-        for cid, cen in cents.items():
-            s = textsim.cosine(v, cen)
-            if s > best_s and abs(latest(clusters[cid]) - t) < 30 * 3600:
-                best, best_s = cid, s
-        if best is not None and best_s >= config.CLUSTER_THRESHOLD:
-            clusters[best]["articles"].append(u)
-            cen = {}
-            for m in clusters[best]["articles"]:
-                textsim.add_into(cen, idx.vec(arts[m]["title"]))
-            cents[best] = textsim.normalized(cen)
-            a["cluster"] = best
-            joined += 1
-        else:
-            cid = short_id(u)
-            clusters[cid] = {"articles": [u], "importance": None, "category": None, "scored_coverage": 0}
-            cents[cid] = v
-            a["cluster"] = cid
-            made += 1
-    print(f"  {made} new stories, {joined} articles joined existing stories")
-
-
-def titles_of(state, c, n=2):
+def _schema_fields(schema):
+    """Plain description of the fields each item must have (Groq JSON mode needs it in the instructions)."""
+    props = (schema.get("items") or {}).get("properties", {})
     out = []
-    for u in c["articles"]:
-        t = state["articles"][u]["title"].strip()
-        if t and t not in out:
-            out.append(t)
-        if len(out) >= n:
-            break
-    return out
+    for name, spec in props.items():
+        kind = spec.get("type", "STRING").lower()
+        if spec.get("enum"):
+            out.append(f'"{name}": one of {", ".join(spec["enum"])}')
+        else:
+            out.append(f'"{name}": {kind}')
+    return "; ".join(out)
 
 
-def main_section(state, c):
-    secs = Counter(state["articles"][u]["section"] for u in c["articles"] if state["articles"][u]["section"])
-    return secs.most_common(1)[0][0] if secs else ""
+class Groq:
+    """Emergency backup from another company, used only when every Gemini model is down or used up.
+    Kept inside Groq's free limits: tokens per minute (calls are spaced out) and tokens per day."""
+
+    def __init__(self):
+        self.key = os.environ.get("GROQ_API_KEY", "").strip()
+        self.model = config.GROQ_MODEL
+        self.calls = self.ok_calls = self.errors = 0
+        self.max_calls = config.GROQ_MAX_CALLS_PER_RUN
+        self.tokens_in = self.tokens_out = 0
+        self.day_tokens = 0          # set from the saved state; tokens used today
+        self.exhausted = False
+        self.last_error = False
+        self.used_model = None
+        self.recent = []             # (time, tokens) of the last minute, for pacing
+        self.reasoning_param = True  # "reasoning_effort": low keeps answers fast and token-cheap
+
+    @property
+    def available(self):
+        return (bool(self.key) and not self.exhausted and self.ok_calls < self.max_calls
+                and self.errors < 4 and self.day_tokens < config.GROQ_DAILY_TOKENS)
+
+    def _post(self, body):
+        req = urllib.request.Request(GROQ_API, data=json.dumps(body).encode("utf-8"), method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f"Bearer {self.key}",
+                                              "Accept": "application/json",
+                                              "User-Agent": "Sarkotha-NewsBrief/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            except ValueError:
+                return e.code, {}
+        except (URLError, TimeoutError, OSError, ValueError) as e:
+            print(f"  ! Groq network error: {e}")
+            return 0, {}
+
+    def _pace(self, need):
+        """Wait so that the tokens sent in any minute stay under Groq's per-minute limit."""
+        while True:
+            now = time.time()
+            self.recent = [(t, n) for t, n in self.recent if now - t < 60]
+            if not self.recent or sum(n for _, n in self.recent) + need <= config.GROQ_TOKENS_PER_MINUTE:
+                return
+            time.sleep(max(1.0, 61 - (now - self.recent[0][0])))
+
+    def json(self, system, prompt, schema, temperature=0.3):
+        system2 = (system + "\n\nReply with JSON only: an object {\"items\": [...]} with one item per input, "
+                   "each item having these fields: " + _schema_fields(schema))
+        body = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": system2}, {"role": "user", "content": prompt}],
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "max_completion_tokens": 3000,
+        }
+        if self.reasoning_param:
+            body["reasoning_effort"] = "low"
+        estimate = (len(system2) + len(prompt)) // 2 + 1200  # rough tokens for Bangla text + answer
+        attempts = 0
+        self.last_error = False
+        while self.available:
+            self._pace(estimate)
+            self.calls += 1
+            status, data = self._post(body)
+            if status == 200:
+                used = (data.get("usage") or {}).get("total_tokens", estimate)
+                self.recent.append((time.time(), used))
+                self.day_tokens += used
+                self.tokens_in += (data.get("usage") or {}).get("prompt_tokens", 0)
+                self.tokens_out += (data.get("usage") or {}).get("completion_tokens", 0)
+                self.ok_calls += 1
+                self.used_model = "groq:" + self.model
+                try:
+                    text = data["choices"][0]["message"]["content"]
+                    obj = json.loads(text)
+                except (KeyError, IndexError, TypeError, ValueError):
+                    print("  ! could not read Groq JSON")
+                    return None
+                return obj.get("items") if isinstance(obj, dict) else obj
+            msg = json.dumps(data)[:300]
+            self.recent.append((time.time(), estimate))
+            if status == 400 and "reasoning" in msg.lower() and self.reasoning_param:
+                self.reasoning_param = False  # model does not take this setting: send without it
+                body.pop("reasoning_effort", None)
+                continue
+            self.errors += 1
+            self.last_error = True
+            attempts += 1
+            low = msg.lower()
+            if status == 429:
+                if "per day" in low or "tpd" in low or "rpd" in low:
+                    print("  ! Groq's free daily limit is used; backup waits until tomorrow")
+                    self.exhausted = True
+                    return None
+                if attempts >= 3:
+                    return None
+                time.sleep(30 * attempts)
+                continue
+            if status in (0, 500, 502, 503, 504) and attempts < 3:
+                time.sleep(10 * attempts)
+                continue
+            if status == 401:
+                print("  ! Groq key was refused; check the GROQ_API_KEY secret")
+                self.exhausted = True
+                return None
+            if status == 403:
+                print(f"  ! Groq refused the request (403) {msg[:120]}; backup is off for this run")
+                self.exhausted = True
+                return None
+            print(f"  ! Groq error {status}: {msg}")
+            return None
+        return None
 
 
-# ---------------------------------------------------------------- 3. AI editor
-EDITOR_SYSTEM = """EDITOR
-You are the news editor of a Bangla news-brief app for general readers in Bangladesh.
-You receive NEW ITEMS: headline clusters collected from many Bangladeshi news portals in the last day,
-and EXISTING STORIES already in the app. For every NEW item return:
-- category: one of {cats}
-- importance (1-10) for a general Bangladeshi reader:
-  9-10 major national or world events affecting many people (major disasters, nationwide decisions, elections, wars);
-  7-8 significant government or court decisions, big accidents with deaths, prices/economy changes people feel, national-team results;
-  5-6 notable news; 3-4 local or minor news;
-  1-2 NOT news for this app: opinion or columns, horoscope, recipes, lifestyle tips, quizzes, rumours or gossip
-  about private lives, sponsored content, photo galleries, "today in history", job circulars, prayer times.
-  Judge entertainment, sports, technology, education and health news fairly within their own field: a film or
-  drama release, a music or award event, a notable artist's news, a big league or tournament result, a new phone
-  or app launch, exam results or admission news are real news (usually 4-7), not gossip.
-  "outlets" = how many different portals covered it. More outlets usually means more important.
-- same_as: the id (Nxx or Exx) of another item about the SAME specific event (same accident, same match,
-  same announcement), otherwise "". Same topic is not enough; it must be the same event.
-Return one object per NEW item."""
-
-
-def gemini_out(ai):
-    """Gemini cannot help any more this run: every model down / used up, or too many failed tries."""
-    return ai.exhausted or getattr(ai, "errors", 0) >= getattr(ai, "max_errors", 10 ** 9)
-
-
-def pick_ai(ai, backup):
-    """Gemini first; the backup (Groq) only when Gemini is out for this run. None = stop AI work."""
-    if not gemini_out(ai):
-        return ai if ai.available else None
-    if backup is not None and backup.available:
-        return backup
+def _parse(data):
+    try:
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    except (KeyError, IndexError, TypeError):
+        print(f"  ! Gemini returned no content: {json.dumps(data)[:300]}")
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        m = re.search(r"\[.*\]|\{.*\}", text, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except ValueError:
+                pass
+    print("  ! could not read Gemini JSON")
     return None
 
 
-def run_editor(state, ai, backup=None):
-    clusters = state["clusters"]
-    todo = [cid for cid, c in clusters.items()
-            if c.get("importance") is None or coverage(state, c) >= c.get("scored_coverage", 0) + 2]
-    todo.sort(key=lambda cid: (max(state["articles"][u]["published"] for u in clusters[cid]["articles"]),
-                               coverage(state, clusters[cid])),
-              reverse=True)  # newest headlines first
-    todo = todo[:config.MAX_EDITOR_ITEMS_PER_RUN]
-    if not todo:
-        return
-    existing = [cid for cid, c in clusters.items() if c.get("brief")]
-    existing.sort(key=lambda cid: clusters[cid].get("summarized_at", ""), reverse=True)
-    emap = {f"E{i}": cid for i, cid in enumerate(existing[:300], 1)}
-    elines = [f"{eid} | {clusters[cid]['brief']['headline']}" for eid, cid in emap.items()]
+class MockLLM:
+    """Deterministic stand-in used by the offline test (no network, no key)."""
 
-    schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
-        "id": {"type": "STRING"},
-        "category": {"type": "STRING", "enum": config.CATEGORY_IDS},
-        "importance": {"type": "INTEGER"},
-        "same_as": {"type": "STRING"},
-    }, "required": ["id", "category", "importance", "same_as"]}}
-    system = EDITOR_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
+    def __init__(self):
+        self.calls = 0
+        self.max_calls = 999
+        self.exhausted = False
+        self.used_model = "mock"
+        self.tokens_in = self.tokens_out = 0
+        self.available = True
 
-    merges, scored = [], 0
-    editor_cap = max(2, int(ai.max_calls * 0.4))  # keep most of the run's AI answers for writing briefs
-    pos, announced = 0, False
-    while pos < len(todo):
-        client = pick_ai(ai, backup)
-        if client is None:
-            print("  (AI call limit for this run reached; remaining stories wait for the next run)")
-            break
-        if client is ai and getattr(ai, "ok_calls", 0) >= editor_cap:
-            print("  (editor's share of this run's AI calls used; remaining headlines are judged next run)")
-            break
-        if client is backup and backup.ok_calls >= config.GROQ_EDITOR_CALLS:
-            break
-        if client is backup and not announced:
-            print("  Gemini is out; emergency backup (Groq) judges the newest headlines")
-            announced = True
-        size = config.EDITOR_BATCH if client is ai else config.GROQ_EDITOR_BATCH
-        batch, pos = todo[pos:pos + size], pos + size
-        ex = elines if client is ai else elines[:60]  # the backup gets a shorter list (per-minute token limit)
-        nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
-        nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
-                  + " / ".join(titles_of(state, clusters[cid])) for nid, cid in nmap.items()]
-        prompt = ("EXISTING STORIES:\n" + ("\n".join(ex) or "(none)")
-                  + "\n\nNEW ITEMS:\n" + "\n".join(nlines))
-        result = client.json(system, prompt, schema, temperature=0.1)
-        if result is None and client is ai and gemini_out(ai) and backup is not None and backup.available:
-            pos -= size  # Gemini just went out: hand these same headlines to the backup
-            continue
-        result = result or []
-        for r in result if isinstance(result, list) else []:
-            cid = nmap.get(str(r.get("id", "")).strip())
-            if not cid or cid not in clusters:
-                continue
-            c = clusters[cid]
-            cat = r.get("category")
-            c["category"] = cat if cat in CAT_NAMES else "others"
-            try:
-                c["importance"] = max(1, min(10, int(r.get("importance", 1))))
-            except (TypeError, ValueError):
-                c["importance"] = 1
-            c["scored_coverage"] = coverage(state, c)
-            scored += 1
-            same = str(r.get("same_as") or "").strip()
-            target = nmap.get(same) or emap.get(same)
-            if target and target != cid:
-                merges.append((cid, target))
-    merged = apply_merges(state, merges)
-    print(f"  editor scored {scored} stories, merged {merged} duplicates")
-
-
-def apply_merges(state, merges):
-    clusters, parent = state["clusters"], {}
-
-    def find(x):
-        while parent.get(x, x) != x:
-            x = parent[x]
-        return x
-
-    for a, b in merges:
-        ra, rb = find(a), find(b)
-        if ra == rb:
-            continue
-        # keep the one that already has a brief, else the bigger one
-        ca, cb = clusters.get(ra), clusters.get(rb)
-        if ca is None or cb is None:
-            continue
-        keep_b = bool(cb.get("brief")) or (not ca.get("brief") and len(cb["articles"]) >= len(ca["articles"]))
-        src, dst = (ra, rb) if keep_b else (rb, ra)
-        parent[src] = dst
-    n = 0
-    for src in list(parent):
-        dst = find(src)
-        if src == dst or src not in state["clusters"] or dst not in state["clusters"]:
-            continue
-        s, d = state["clusters"][src], state["clusters"][dst]
-        for u in s["articles"]:
-            if u not in d["articles"]:
-                d["articles"].append(u)
-                state["articles"][u]["cluster"] = dst
-        d["importance"] = max(d.get("importance") or 0, s.get("importance") or 0) or None
-        d["category"] = d.get("category") or s.get("category")
-        d["scored_coverage"] = coverage(state, d)
-        del state["clusters"][src]
-        n += 1
-    return n
-
-
-# ---------------------------------------------------------------- 4. AI briefs
-BRIEF_SYSTEM = """You write short news briefs in standard Bangla (প্রমিত বাংলা) for a Bangladeshi news app.
-Each STORY has excerpts from one to three news portals reporting the same event. For each story return:
-- headline: a clear, neutral Bangla headline of at most 12 words, in your own words.
-- summary: 3 to 6 sentences, about 60 to 100 words in total (never more than 100), in your own words. Say what happened, who, where, when,
-  and the key number or consequence. Use ONLY facts stated in the excerpts; never add facts. If the portals give
-  different figures, mention that or attribute the figure to its source. Neutral tone: no opinion, no clickbait,
-  no emojis, no exclamation marks. Do not copy sentences from the excerpts. End sentences with "।".
-  If the excerpts are thin, write fewer sentences rather than guessing.
-- category: one of {cats}
-- skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery).
-Write everything in Bangla script (names of foreign people and places may stay as commonly written in Bangla news)."""
-
-
-def build_excerpts(state, cid, sources_by_id):
-    c = state["clusters"][cid]
-    arts = state["articles"]
-    picked, seen_src = [], set()
-    # earliest reporting first, one article per outlet
-    for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
-        s = arts[u]["source"]
-        if s in seen_src:
-            continue
-        seen_src.add(s)
-        picked.append(u)
-        if len(picked) >= config.SOURCES_PER_STORY:
-            break
-    return picked
-
-
-def apply_page_date(article, ex, now):
-    """An article without a feed date takes the publish time printed on its own page."""
-    if article.get("dated", True) or not ex.get("published"):
-        return
-    d = feeds.parse_date(ex["published"])
-    if d and d.timestamp() <= now.timestamp() + 3600:
-        article["published"] = iso(d)
-        article["dated"] = True
-
-
-def fetch_pages(urls):
-    def one(u):
-        status, page = net.fetch(u)
-        ex = extract.extract(page)
-        ex["status"] = status
-        return u, ex
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        return dict(pool.map(one, urls))
-
-
-def write_briefs(state, ai, sources_by_id, now, backup=None):
-    clusters, arts = state["clusters"], state["articles"]
-
-    def first_time(c):
-        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
-        return min(parse_iso(arts[u]["published"]) for u in dated)
-
-    def age_h(c):
-        return (now - first_time(c)).total_seconds() / 3600
-
-    def eligible(c):
-        imp = c.get("importance")
-        if imp is not None and imp < 7 and age_h(c) > config.FRESH_HOURS and not c.get("brief"):
-            return False  # old news: only the big stories are still worth a new brief
-        # rewrite: briefs in an old style, and important briefs the emergency backup wrote while Gemini was out
-        old = c.get("brief") and (c["brief"].get("v") != BRIEF_VERSION or (
-            c["brief"].get("by") == "backup" and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE))
-        if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
-            return False
-        cov = coverage(state, c)
-        return imp >= config.MIN_IMPORTANCE or (cov >= config.WIDE_COVERAGE and imp >= config.MIN_IMPORTANCE_IF_WIDELY_COVERED)
-
-    def rank(cid):
-        # importance and outlet count, plus a bonus for fresh news so new stories are never stuck behind old ones
-        c = clusters[cid]
-        fresh = max(0.0, 10 - age_h(c))  # up to +10 for news from the last hours
-        return c["importance"] * 2 + min(coverage(state, c), 6) + fresh
-
-    main = sorted((cid for cid, c in clusters.items() if eligible(c)), key=rank, reverse=True)
-    # make sure every category tab has stories: top up thin categories with their best remaining news
-    have = Counter(c.get("category") for c in clusters.values() if c.get("brief"))
-    picked = set(main)
-    extra = []
-    for cat in config.CATEGORY_IDS:
-        need = config.CATEGORY_MIN - have[cat]
-        if need <= 0:
-            continue
-        pool = [cid for cid, c in clusters.items()
-                if c.get("category") == cat and cid not in picked and not c.get("brief")
-                and (c.get("importance") or 0) >= 3 and c.get("brief_failed", 0) < 2
-                and age_h(c) <= config.FRESH_HOURS]
-        pool.sort(key=rank, reverse=True)
-        extra += pool[:need]
-    todo = (extra[:config.MAX_SUMMARIES_PER_RUN // 3] + main)[:config.MAX_SUMMARIES_PER_RUN]
-    if not todo:
-        print("  no new stories need a brief")
-        return
-
-    picks = {cid: build_excerpts(state, cid, sources_by_id) for cid in todo}
-    pages = fetch_pages([u for us in picks.values() for u in us])
-    for u, ex in pages.items():
-        mark_tried(arts[u], ex["status"])
-        apply_page_date(arts[u], ex, now)
-        note_page_photo(arts[u], ex, u)
-
-    schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
-        "id": {"type": "STRING"}, "headline": {"type": "STRING"}, "summary": {"type": "STRING"},
-        "category": {"type": "STRING", "enum": config.CATEGORY_IDS}, "skip": {"type": "BOOLEAN"},
-    }, "required": ["id", "headline", "summary", "category", "skip"]}}
-    system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
-
-    done = by_backup = 0
-    pos, announced = 0, False
-    while pos < len(todo):
-        client = pick_ai(ai, backup)
-        if client is None:
-            print("  (AI call limit for this run reached; remaining briefs wait for the next run)")
-            break
-        on_backup = client is backup
-        if on_backup and not announced:
-            print("  Gemini is out; emergency backup (Groq) writes the most important new stories")
-            announced = True
-        size = config.SUMMARY_BATCH if not on_backup else config.GROQ_SUMMARY_BATCH
-        batch, pos = todo[pos:pos + size], pos + size
-        if on_backup:
-            batch = [cid for cid in batch if (clusters[cid].get("brief") or {}).get("by") != "backup"]
-            if not batch:
-                continue  # already has a backup brief; waits for Gemini to rewrite it
-        chars = config.EXCERPT_CHARS if not on_backup else config.GROQ_EXCERPT_CHARS
-        smap, blocks = {}, []
-        for i, cid in enumerate(batch, 1):
-            parts = []
-            for u in (picks[cid] if not on_backup else picks[cid][:2]):
-                ex = pages.get(u) or {}
-                body = (ex.get("text") or ex.get("description") or "").strip()[:chars]
-                parts.append(f"Outlet: {sources_by_id[arts[u]['source']]['name']}\n"
-                             f"Headline: {arts[u]['title']}\nText: {body or '(headline only)'}")
-            if not any("Text: (headline only)" not in p for p in parts) and len(parts) < 2:
-                clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
-                continue  # too little to summarise honestly; try again next run
-            sid = f"S{i}"
-            smap[sid] = cid
-            blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n" + "\n---\n".join(parts))
-        if not blocks:
-            continue
-        raw = client.json(system, "\n\n".join(blocks), schema, temperature=0.3)
-        if raw is None and not on_backup and gemini_out(ai) and backup is not None and backup.available:
-            pos -= size  # Gemini just went out: hand these same stories to the backup
-            continue
-        if raw is None and getattr(client, "last_error", False):
-            continue  # AI trouble, not the stories' fault: they are tried again next run
-        result = raw or []
-        got = set()
-        for r in result if isinstance(result, list) else []:
-            cid = smap.get(str(r.get("id", "")).strip())
-            if not cid or cid not in clusters:
-                continue
-            got.add(cid)
-            c = clusters[cid]
-            if r.get("skip"):
-                c["importance"] = 1
-                continue
-            summary = clean_summary(r.get("summary", ""))
-            headline = (r.get("headline") or "").strip().strip("।")
-            if not has_bangla(summary) or len(summary) < 40:
-                c["brief_failed"] = c.get("brief_failed", 0) + 1
-                continue
-            if not has_bangla(headline):
-                headline = titles_of(state, c, 1)[0]
-            if r.get("category") in CAT_NAMES:
-                c["category"] = r["category"]
-            c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
-                          "by": "backup" if on_backup else "gemini"}
-            by_backup += on_backup
-            c["summarized_at"] = iso(now)
-            c["summarized_coverage"] = coverage(state, c)
-            done += 1
-        for cid in smap.values():
-            if cid not in got:
-                clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
-    print(f"  wrote {done} new briefs" + (f" ({by_backup} by the emergency backup)" if by_backup else ""))
-
-
-def clean_summary(s):
-    s = " ".join((s or "").split())
-    parts = [p.strip() for p in s.replace("!", "।").split("।") if p.strip()]
-    s = "। ".join(parts[:6])
-    if s and not s.endswith(("।", "?")):
-        s += "।"
-    return s[:1200]
-
-
-def mark_tried(article, status):
-    """Stop re-reading a page once it answered, or after 3 failed tries (network trouble is retried)."""
-    article["img_tries"] = article.get("img_tries", 0) + 1
-    if status in (200, 401, 403, 404, 410) or article["img_tries"] >= 3:
-        article["img_tried"] = True
-
-
-IMAGE_CHECK = 3  # version of the photo check; photos judged by an older, stricter check are judged again
-
-
-def usable_image(article):
-    rejected = article.get("image_ok") is False and article.get("image_check") == IMAGE_CHECK
-    return bool(article.get("image")) and not rejected
-
-
-def note_page_photo(article, ex, url):
-    """Remember the photo printed on the article's own page. It is used when the news-list photo is missing or
-    dead; otherwise the news-list photo stays (page photos often carry the outlet's logo banner)."""
-    if ex.get("status") in (200, 401, 403, 404, 410) or article.get("img_tries", 0) >= 3:
-        article["page_done"] = True
-    img = https(ex.get("image", ""), url)
-    if not img:
-        return False
-    article["page_image"] = img
-    if not usable_image(article) and img != article.get("image"):
-        article["image"] = img
-        article.pop("image_ok", None)
-        article.pop("image_check", None)
-    return True
-
-
-def verify_images(state, limit=120):
-    """Check unverified photo links of stories in the feed; dead or blocked links are dropped."""
-    arts, todo = state["articles"], []
-    for c in state["clusters"].values():
-        if not c.get("brief"):
-            continue
-        for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
-            a = arts[u]
-            if a.get("image") and a.get("image_check") != IMAGE_CHECK:
-                todo.append(u)
-                break  # the first candidate is enough; if it fails the next one is checked next time
-            if usable_image(a):
-                break
-    todo = todo[:limit]
-    if not todo:
-        return
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda u: (u, net.image_ok(arts[u]["image"])), todo))
-    bad = 0
-    swapped = 0
-    for u, ok in results:
-        a = arts[u]
-        a["image_ok"] = ok
-        a["image_check"] = IMAGE_CHECK
-        if not ok and a.get("page_image") and a["page_image"] != a["image"]:
-            a["image"] = a["page_image"]  # news-list photo is dead: use the article page's photo instead
-            a.pop("image_ok", None)
-            a.pop("image_check", None)
-            swapped += 1
-        bad += not ok
-    print(f"  checked {len(todo)} photo links, {bad} did not load" + (f", {swapped} replaced by the article page's photo" if swapped else ""))
-
-
-def backfill_images(state, now, limit=60):
-    """Briefs without a working photo: look at the other outlets' pages for one (a few per run)."""
-    arts, jobs = state["articles"], []
-    for c in state["clusters"].values():
-        if not c.get("brief") or any(usable_image(arts[u]) for u in c["articles"]):
-            continue
-        untried = [u for u in c["articles"] if not arts[u].get("page_done") and arts[u].get("img_tries", 0) < 3]
-        jobs += untried[:3]
-    jobs = jobs[:limit]
-    if not jobs:
-        return
-    found = 0
-    for u, ex in fetch_pages(jobs).items():
-        mark_tried(arts[u], ex["status"])
-        apply_page_date(arts[u], ex, now)
-        if note_page_photo(arts[u], ex, u):
-            found += 1
-    print(f"  looked for missing photos on {len(jobs)} pages, found {found}")
-
-
-# ---------------------------------------------------------------- 5. output
-def pick_image(state, c, sources_by_id):
-    arts = state["articles"]
-    ordered = sorted(c["articles"], key=lambda u: arts[u]["published"])
-    for u in ordered:
-        img = https(arts[u].get("image", "")) if usable_image(arts[u]) else ""
-        if img:
-            src = sources_by_id.get(arts[u]["source"], {})
-            return u, {"url": img, "credit": f"ছবি: {src.get('name', arts[u]['source'])}",
-                       "source": src.get("name", ""), "caption": arts[u].get("image_caption", "")[:200]}
-    return (ordered[0] if ordered else None), None
-
-
-def build_output(state, sources_by_id, now):
-    arts, stories = state["articles"], []
-    for cid, c in state["clusters"].items():
-        if not c.get("brief"):
-            continue
-        primary, image = pick_image(state, c, sources_by_id)
-        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
-        times = sorted(parse_iso(arts[u]["published"]) for u in dated)
-        last = max(parse_iso(arts[u]["published"]) for u in c["articles"])
-        srcs, seen = [], set()
-        for u in ([primary] if primary else []) + sorted(c["articles"], key=lambda u: arts[u]["published"]):
-            s = arts[u]["source"]
-            if s in seen:
-                continue
-            seen.add(s)
-            srcs.append({"name": sources_by_id.get(s, {}).get("name", s), "url": u, "title": arts[u]["title"]})
-        age_h = (now - times[0]).total_seconds() / 3600
-        cov = len(seen)
-        score = round((c.get("importance") or 1) * 10 + min(cov, 8) * 4 - age_h * 1.5, 1)
-        cat = c.get("category") if c.get("category") in CAT_NAMES else "others"
-        stories.append({
-            "id": cid,
-            "headline": c["brief"]["headline"],
-            "summary": c["brief"]["summary"],
-            "category": cat,
-            "category_name": CAT_NAMES[cat],
-            "importance": c.get("importance"),
-            "coverage": cov,
-            "published_at": iso(times[0]),
-            "updated_at": iso(last),
-            "score": score,
-            "image": image,
-            "sources": srcs,
-        })
-    stories.sort(key=lambda s: s["published_at"], reverse=True)  # newest first; apps can re-sort by "score"
-    return {
-        "version": 1,
-        "generated_at": iso(now),
-        "categories": [{"id": k, "name": v} for k, v in config.CATEGORIES],
-        "count": len(stories[:400]),
-        "stories": stories[:400],
-    }
-
-
-def ai_budget(state, now):
-    """Spread the daily free quota over the day: per-run limit = fair share of what is left (bursts allowed)."""
-    pacific = now - timedelta(hours=8)  # quota day starts at midnight US Pacific
-    rec = state.setdefault("ai_day", {})
-    if rec.get("date") != pacific.strftime("%Y-%m-%d"):
-        rec.clear()
-        rec.update(date=pacific.strftime("%Y-%m-%d"), calls=0)
-    used = rec.setdefault("models", {})
-    remaining = sum(max(0, config.model_daily_limit(m) - used.get(m, 0)) for m in config.GEMINI_MODELS)
-    runs_left = max(1.0, (24 - pacific.hour - pacific.minute / 60) * config.RUNS_PER_HOUR)
-    per_run = min(config.MAX_LLM_CALLS_PER_RUN, remaining, max(4, math.ceil(2 * remaining / runs_left)))
-    return per_run, rec
-
-
-# ---------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="site")
-    ap.add_argument("--state-in", help="read previous state from this file instead of STATE_URL")
-    ap.add_argument("--mock", action="store_true", help="use a fake AI (offline test)")
-    ap.add_argument("--discover", action="store_true", help="only report which feeds work for each source")
-    args = ap.parse_args()
-
-    sources = config.load_sources()
-    sources_by_id = {s["id"]: s for s in sources}
-
-    if args.discover:
-        for s in sources:
-            urls, notes = (s["feeds"], ["(set in sources.json)"]) if s.get("feeds") else feeds.discover(s)
-            print(f"{s['id']:<14} {'OK ' if urls else 'NONE'} {'; '.join(notes)}")
-        return
-
-    now = now_utc()
-    state = load_state(args)
-    state["runs"] = state.get("runs", 0) + 1
-    report = {"started": iso(now), "sources": {}}
-    ai = llm.MockLLM() if args.mock else llm.Gemini()
-    backup = None if args.mock else llm.Groq()
-    if backup is not None and not backup.key:
-        backup = None  # no GROQ_API_KEY secret: no emergency backup
-    budget, ai_day = ai_budget(state, now)
-    if not args.mock:
-        ai.max_calls = budget
-        ai.day_counts = ai_day["models"]  # shared: counts are saved with the state
-        today = ", ".join(f"{m.replace('gemini-', '')} {ai_day['models'].get(m, 0)}/{config.model_daily_limit(m)}"
-                          for m in config.GEMINI_MODELS if config.model_daily_limit(m) > 0)
-        print(f"AI budget this run: {budget} answers (used today: {today})")
-        if backup is not None:
-            backup.day_tokens = ai_day.get("groq_tokens", 0)
-            print(f"Emergency backup (Groq) ready: {backup.day_tokens // 1000}K of {config.GROQ_DAILY_TOKENS // 1000}K tokens used today")
-    if not args.mock and not ai.key:
-        print("WARNING: GEMINI_API_KEY is not set; collecting only, no briefs this run.")
-
-    print("1) Collecting")
-    prune(state, now)
-    new_urls = collect(sources, state, now, report)
-    print("2) Grouping same-event headlines")
-    group(state, new_urls)
-    print("3) AI editor: importance, category, duplicates")
-    run_editor(state, ai, backup)
-    print("4) AI briefs")
-    write_briefs(state, ai, sources_by_id, now, backup)
-    verify_images(state)
-    backfill_images(state, now)
-    verify_images(state)
-    print("5) Writing output")
-    ai_day["calls"] += ai.calls
-    if backup is not None:
-        ai_day["groq_tokens"] = backup.day_tokens
-    out = build_output(state, sources_by_id, now)
-
-    os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "news.json"), "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-    with open(os.path.join(args.out, "state.json"), "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
-    report["source_health"] = []
-    for s_ in sources:
-        f = state["feeds"].get(s_["id"], {})
-        if f.get("down_since"):
-            why = (f.get("notes") or ["no news found"])[-1]
-            report["source_health"].append(
-                f"{s_['id']}: NOT WORKING since {f['down_since'][:16]} UTC; last worked {(f.get('last_ok') or 'never')[:16]}; "
-                f"next check {f.get('next_check', '')[:16]} UTC; reason: {why}")
-        else:
-            report["source_health"].append(f"{s_['id']}: working (last news {(f.get('last_ok') or '')[:16]} UTC)")
-    report["photo_problems"] = [f"{host}: {what} x{n}" for (host, what), n in net.PHOTO_PROBLEMS.most_common(20)]
-    report["stories_without_photo"] = sum(1 for s in out["stories"] if not s.get("image"))
-    report.update({"finished": iso(now_utc()), "stories": out["count"], "ai_calls": ai.calls,
-                   "ai_model": ai.used_model, "tokens_in": ai.tokens_in, "tokens_out": ai.tokens_out,
-                   "articles_tracked": len(state["articles"]), "groups": len(state["clusters"])})
-    with open(os.path.join(args.out, "report.json"), "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=1)
-    web = os.path.join(config.ROOT, "web", "index.html")
-    if os.path.exists(web):
-        shutil.copy(web, os.path.join(args.out, "index.html"))
-    by = ", ".join(f"{m.replace('gemini-', '')}: {n}" for m, n in getattr(ai, "answered_by", {}).items()) or "Gemini: 0"
-    if backup is not None and backup.ok_calls:
-        by = f"{by}, Groq backup: {backup.ok_calls}"
-    print(f"Done: {out['count']} stories in feed | AI answers {getattr(ai, 'ok_calls', ai.calls)}, failed tries {getattr(ai, 'errors', 0)} ({by}) | "
-          f"tokens in/out {ai.tokens_in}/{ai.tokens_out}")
-
-
-if __name__ == "__main__":
-    main()
+    def json(self, system, prompt, schema, temperature=0.3):
+        self.calls += 1
+        if "EDITOR" in system:
+            out = []
+            for line in prompt.splitlines():
+                m = re.match(r"^(N\d+) \| outlets:(\d+) \| section:([^|]*) \| (.*)$", line)
+                if not m:
+                    continue
+                sid, outlets, section, title = m.group(1), int(m.group(2)), m.group(3).strip(), m.group(4)
+                cat = "sports" if ("খেলা" in section or "sports" in section or "জিম্বাবুয়ে" in title) else "national"
+                same = ""
+                if "মিরপুর" in title:  # simulate the editor catching reworded duplicates
+                    for l2 in prompt.splitlines():
+                        if "মিরপুর" in l2 and l2.split(" | ")[0] != sid:
+                            same = l2.split(" | ")[0]
+                            break
+                imp = 2 if "রাশিফল" in title else min(9, 4 + outlets)
+                if "সিনেমা" in title:  # entertainment news that only the per-category top-up lets in
+                    cat, imp = "entertainment", 3
+                elif "কালবেলা" in title or "শিরোনাম" in title:
+                    imp = 2
+                out.append({"id": sid, "category": cat, "importance": imp, "same_as": same})
+            return out
+        out = []
+        for m in re.finditer(r"^### STORY (S\d+)\n(?:.*\n)*?Headline: (.*)$", prompt, re.M):
+            out.append({"id": m.group(1), "headline": m.group(2)[:60],
+                        "summary": "এটি পরীক্ষামূলক সারাংশ। এখানে মূল ঘটনার সংক্ষিপ্ত বিবরণ থাকবে। বিস্তারিত মূল সংবাদে।",
+                        "category": "", "skip": False})
+        return out

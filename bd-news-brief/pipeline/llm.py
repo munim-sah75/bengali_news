@@ -32,6 +32,8 @@ class Gemini:
         self.last_error = False  # True when the last request failed because of Gemini trouble
         self.day_counts = {}     # model -> requests sent today (shared with the saved state)
         self.answered_by = {}    # model -> answers this run (for the log)
+        self.quick = False       # True when Gemini was down in a recent run: fewer retries, less waiting
+        self.all_down = False    # True when every model failed in this run
 
     def usable(self, model):
         limit = config.model_daily_limit(model)
@@ -124,7 +126,7 @@ class Gemini:
                 time.sleep(wait)
                 continue
             if status in (0, 500, 502, 503, 504):
-                if attempts >= 4:
+                if attempts >= 4 or (self.quick and attempts >= 2):
                     self.down.add(model)
                     nxt = self._switch(idx, "keeps failing")
                     if nxt is not None:
@@ -133,6 +135,7 @@ class Gemini:
                     if self._first_usable() is None:
                         print("  ! Gemini is down for every model right now; AI work waits for the next run")
                         self.exhausted = True
+                        self.all_down = True
                     else:
                         print(f"  ! Gemini error {status} four times; these stories are retried next run")
                     return None
