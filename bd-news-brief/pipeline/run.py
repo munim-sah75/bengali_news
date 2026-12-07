@@ -401,7 +401,10 @@ def build_excerpts(state, cid, sources_by_id):
 
 def fetch_pages(urls):
     def one(u):
-        return u, extract.extract(net.get(u))
+        status, page = net.fetch(u)
+        ex = extract.extract(page)
+        ex["status"] = status
+        return u, ex
     with ThreadPoolExecutor(max_workers=8) as pool:
         return dict(pool.map(one, urls))
 
@@ -442,7 +445,7 @@ def write_briefs(state, ai, sources_by_id, now):
     picks = {cid: build_excerpts(state, cid, sources_by_id) for cid in todo}
     pages = fetch_pages([u for us in picks.values() for u in us])
     for u, ex in pages.items():
-        arts[u]["img_tried"] = True
+        mark_tried(arts[u], ex["status"])
         if ex["image"] and not arts[u].get("image"):
             arts[u]["image"] = https(ex["image"], u)
 
@@ -512,23 +515,60 @@ def clean_summary(s):
     return s[:1200]
 
 
-def backfill_images(state, limit=40):
-    """Briefs without a photo: look at the other outlets' pages for one (a few per run)."""
+def mark_tried(article, status):
+    """Stop re-reading a page once it answered, or after 3 failed tries (network trouble is retried)."""
+    article["img_tries"] = article.get("img_tries", 0) + 1
+    if status in (200, 401, 403, 404, 410) or article["img_tries"] >= 3:
+        article["img_tried"] = True
+
+
+def usable_image(article):
+    return article.get("image") and article.get("image_ok") is not False
+
+
+def verify_images(state, limit=80):
+    """Check unverified photo links of stories in the feed; dead or blocked links are dropped."""
+    arts, todo = state["articles"], []
+    for c in state["clusters"].values():
+        if not c.get("brief"):
+            continue
+        for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
+            a = arts[u]
+            if a.get("image") and "image_ok" not in a:
+                todo.append(u)
+                break  # the first candidate is enough; if it fails the next one is checked next time
+            if usable_image(a):
+                break
+    todo = todo[:limit]
+    if not todo:
+        return
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda u: (u, net.image_ok(arts[u]["image"])), todo))
+    bad = 0
+    for u, ok in results:
+        arts[u]["image_ok"] = ok
+        bad += not ok
+    print(f"  checked {len(todo)} photo links, {bad} did not load")
+
+
+def backfill_images(state, limit=60):
+    """Briefs without a working photo: look at the other outlets' pages for one (a few per run)."""
     arts, jobs = state["articles"], []
     for c in state["clusters"].values():
-        if not c.get("brief") or any(arts[u].get("image") for u in c["articles"]):
+        if not c.get("brief") or any(usable_image(arts[u]) for u in c["articles"]):
             continue
-        untried = [u for u in c["articles"] if not arts[u].get("img_tried")]
-        jobs += untried[:2]
+        untried = [u for u in c["articles"] if not arts[u].get("img_tried") and not arts[u].get("image")]
+        jobs += untried[:3]
     jobs = jobs[:limit]
     if not jobs:
         return
     found = 0
     for u, ex in fetch_pages(jobs).items():
-        arts[u]["img_tried"] = True
+        mark_tried(arts[u], ex["status"])
         img = https(ex["image"], u)
         if img:
             arts[u]["image"] = img
+            arts[u].pop("image_ok", None)
             found += 1
     print(f"  looked for missing photos on {len(jobs)} pages, found {found}")
 
@@ -538,7 +578,7 @@ def pick_image(state, c, sources_by_id):
     arts = state["articles"]
     ordered = sorted(c["articles"], key=lambda u: arts[u]["published"])
     for u in ordered:
-        img = https(arts[u].get("image", ""))
+        img = https(arts[u].get("image", "")) if usable_image(arts[u]) else ""
         if img:
             src = sources_by_id.get(arts[u]["source"], {})
             return u, {"url": img, "credit": f"ছবি: {src.get('name', arts[u]['source'])}",
@@ -623,7 +663,9 @@ def main():
     run_editor(state, ai)
     print("4) AI briefs")
     write_briefs(state, ai, sources_by_id, now)
+    verify_images(state)
     backfill_images(state)
+    verify_images(state)
     print("5) Writing output")
     out = build_output(state, sources_by_id, now)
 

@@ -36,6 +36,18 @@ def _fixture_map():
     return _fixtures
 
 
+def ascii_url(url):
+    """Percent-encode Bangla (non-ASCII) letters in a link so it can be requested; already-encoded parts stay."""
+    p = urllib.parse.urlsplit(url)
+    try:
+        host = p.netloc.encode("idna").decode("ascii")
+    except UnicodeError:
+        host = p.netloc
+    safe = "/:@!$&'()*+,;=%~-._"
+    return urllib.parse.urlunsplit((p.scheme, host, urllib.parse.quote(p.path, safe=safe),
+                                    urllib.parse.quote(p.query, safe=safe + "?"), ""))
+
+
 def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
     """Return (status, text). status is 0 on network error; text is None unless 200."""
     if os.environ.get("FIXTURE_DIR"):
@@ -56,7 +68,7 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
-        req = urllib.request.Request(url, headers={
+        req = urllib.request.Request(ascii_url(url), headers={
             "User-Agent": config.USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml,application/rss+xml,*/*;q=0.8",
             "Accept-Language": "bn,en;q=0.7",
@@ -76,6 +88,34 @@ def fetch(url, timeout=20, max_bytes=6_000_000, check_robots=True):
             return 0, None
 
 
+def image_ok(url):
+    """True if the photo link really returns an image (catches dead links and sites that block outside use).
+    Unknown (robots-blocked or network trouble) counts as OK so we never drop a photo without proof."""
+    if os.environ.get("FIXTURE_DIR"):
+        return "broken" not in url
+    if not allowed(url):
+        return True
+    host = urllib.parse.urlsplit(url).netloc
+    with _guard:
+        lock = _locks.setdefault(host, threading.Lock())
+    with lock:
+        wait = MIN_INTERVAL - (time.time() - _last.get(host, 0))
+        if wait > 0:
+            time.sleep(wait)
+        _last[host] = time.time()
+        req = urllib.request.Request(ascii_url(url), headers={
+            "User-Agent": config.USER_AGENT, "Accept": "image/*", "Range": "bytes=0-2047"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                ctype = r.headers.get("Content-Type", "").lower()
+                r.read(2048)
+                return ctype.startswith("image/")
+        except HTTPError as e:
+            return e.code not in (401, 403, 404, 410)
+        except (URLError, TimeoutError, OSError, ValueError):
+            return True
+
+
 def get(url, **kw):
     return fetch(url, **kw)[1]
 
@@ -92,7 +132,7 @@ def allowed(url):
         rp.parse((text or "").splitlines() if status == 200 else [])
         with _guard:
             _robots[root] = rp
-    return rp.can_fetch(config.ROBOTS_AGENT, url)
+    return rp.can_fetch(config.ROBOTS_AGENT, ascii_url(url))
 
 
 def robots_text(root):
