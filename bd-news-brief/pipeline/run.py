@@ -311,12 +311,22 @@ def gemini_out(ai):
 
 
 def pick_ai(ai, backup):
-    """Gemini first; the backup (Groq) only when Gemini is out for this run. None = stop AI work."""
+    """Gemini first; then Gemma (same Google key) and last Groq, only when the one before is out for this run.
+    None = stop AI work."""
     if not gemini_out(ai):
         return ai if ai.available else None
+    gemma = getattr(ai, "gemma", None)
+    if gemma is not None and gemma.available:
+        return gemma
     if backup is not None and backup.available:
         return backup
     return None
+
+
+def handed_over(ai, backup, client):
+    """The client just failed and another one can take the same work."""
+    nxt = pick_ai(ai, backup)
+    return nxt is not None and nxt is not client
 
 
 def run_editor(state, ai, backup=None):
@@ -353,22 +363,27 @@ def run_editor(state, ai, backup=None):
         if client is ai and getattr(ai, "ok_calls", 0) >= editor_cap:
             print("  (editor's share of this run's AI calls used; remaining headlines are judged next run)")
             break
+        gemma = getattr(ai, "gemma", None)
         if client is backup and backup.ok_calls >= config.GROQ_EDITOR_CALLS:
             break
-        if client is backup and not announced:
-            print("  Gemini is out; emergency backup (Groq) judges the newest headlines")
-            announced = True
-        size = config.EDITOR_BATCH if client is ai else config.GROQ_EDITOR_BATCH
+        if client is gemma and gemma.ok_calls >= config.GEMMA_EDITOR_CALLS:
+            break
+        if client is not ai and announced != client:
+            name = "backup Gemma" if client is gemma else "emergency backup (Groq)"
+            print(f"  Gemini is out; {name} judges the newest headlines")
+            announced = client
+        size = (config.EDITOR_BATCH if client is ai else
+                config.GEMMA_EDITOR_BATCH if client is gemma else config.GROQ_EDITOR_BATCH)
         batch, pos = todo[pos:pos + size], pos + size
-        ex = elines if client is ai else elines[:60]  # the backup gets a shorter list (per-minute token limit)
+        ex = elines if client is ai else elines[:60]  # backups get a shorter list (per-minute token limit)
         nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
         nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
                   + " / ".join(titles_of(state, clusters[cid])) for nid, cid in nmap.items()]
         prompt = ("EXISTING STORIES:\n" + ("\n".join(ex) or "(none)")
                   + "\n\nNEW ITEMS:\n" + "\n".join(nlines))
         result = client.json(system, prompt, schema, temperature=0.1)
-        if result is None and client is ai and gemini_out(ai) and backup is not None and backup.available:
-            pos -= size  # Gemini just went out: hand these same headlines to the backup
+        if result is None and handed_over(ai, backup, client):
+            pos -= size  # this AI just went out: hand these same headlines to the next one
             continue
         result = result or []
         for r in result if isinstance(result, list) else []:
@@ -495,7 +510,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             return False  # old news: only the big stories are still worth a new brief
         # rewrite: briefs in an old style, and important briefs the emergency backup wrote while Gemini was out
         old = c.get("brief") and (c["brief"].get("v") != BRIEF_VERSION or (
-            c["brief"].get("by") == "backup" and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE))
+            c["brief"].get("by") in ("backup", "gemma") and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
             return False
         cov = coverage(state, c)
@@ -540,29 +555,34 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
 
-    done = by_backup = 0
+    done = by_backup = by_gemma = 0
     pos, announced = 0, False
     while pos < len(todo):
         client = pick_ai(ai, backup)
         if client is None:
             print("  (AI call limit for this run reached; remaining briefs wait for the next run)")
             break
-        on_backup = client is backup
-        if on_backup and not announced:
-            print("  Gemini is out; emergency backup (Groq) writes the most important new stories")
-            announced = True
-            # the backup can write only a few briefs: the last 3 hours' news goes first, so the feed stays current
-            rest = todo[pos:]
-            recent = [cid for cid in rest if age_h(clusters[cid]) <= 3]
-            older = [cid for cid in rest if age_h(clusters[cid]) > 3]
-            todo = todo[:pos] + recent + older
-        size = config.SUMMARY_BATCH if not on_backup else config.GROQ_SUMMARY_BATCH
+        gemma = getattr(ai, "gemma", None)
+        on_backup = client is not ai  # Gemma or Groq
+        if on_backup and announced != client:
+            name = "backup Gemma" if client is gemma else "emergency backup (Groq)"
+            print(f"  Gemini is out; {name} writes the most important new stories")
+            if not announced:
+                # backups write fewer briefs: the last 3 hours' news goes first, so the feed stays current
+                rest = todo[pos:]
+                recent = [cid for cid in rest if age_h(clusters[cid]) <= 3]
+                older = [cid for cid in rest if age_h(clusters[cid]) > 3]
+                todo = todo[:pos] + recent + older
+            announced = client
+        size = (config.SUMMARY_BATCH if client is ai else
+                config.GEMMA_SUMMARY_BATCH if client is gemma else config.GROQ_SUMMARY_BATCH)
         batch, pos = todo[pos:pos + size], pos + size
         if on_backup:
-            batch = [cid for cid in batch if (clusters[cid].get("brief") or {}).get("by") != "backup"]
+            batch = [cid for cid in batch if (clusters[cid].get("brief") or {}).get("by") not in ("backup", "gemma")]
             if not batch:
                 continue  # already has a backup brief; waits for Gemini to rewrite it
-        chars = config.EXCERPT_CHARS if not on_backup else config.GROQ_EXCERPT_CHARS
+        chars = (config.EXCERPT_CHARS if client is ai else
+                 config.GEMMA_EXCERPT_CHARS if client is gemma else config.GROQ_EXCERPT_CHARS)
         smap, blocks = {}, []
         for i, cid in enumerate(batch, 1):
             parts = []
@@ -580,8 +600,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         if not blocks:
             continue
         raw = client.json(system, "\n\n".join(blocks), schema, temperature=0.3)
-        if raw is None and not on_backup and gemini_out(ai) and backup is not None and backup.available:
-            pos -= size  # Gemini just went out: hand these same stories to the backup
+        if raw is None and handed_over(ai, backup, client):
+            pos -= size  # this AI just went out: hand these same stories to the next one
             continue
         if raw is None and getattr(client, "last_error", False):
             continue  # AI trouble, not the stories' fault: they are tried again next run
@@ -606,15 +626,18 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
             c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
-                          "by": "backup" if on_backup else "gemini"}
-            by_backup += on_backup
+                          "by": "gemini" if client is ai else "gemma" if client is gemma else "backup"}
+            by_backup += client is backup
+            by_gemma += client is gemma
             c["summarized_at"] = iso(now)
             c["summarized_coverage"] = coverage(state, c)
             done += 1
         for cid in smap.values():
             if cid not in got:
                 clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
-    print(f"  wrote {done} new briefs" + (f" ({by_backup} by the emergency backup)" if by_backup else ""))
+    extra_note = ", ".join(x for x in [f"{by_gemma} by backup Gemma" if by_gemma else "",
+                                        f"{by_backup} by the emergency backup (Groq)" if by_backup else ""] if x)
+    print(f"  wrote {done} new briefs" + (f" ({extra_note})" if extra_note else ""))
 
 
 def clean_summary(s):
@@ -807,13 +830,21 @@ def main():
     backup = None if args.mock else llm.Groq()
     if backup is not None and not backup.key:
         backup = None  # no GROQ_API_KEY secret: no emergency backup
+    gemma = None if args.mock or not config.GEMMA_MODEL else llm.Gemma()
+    if gemma is not None and gemma.key:
+        ai.gemma = gemma
     budget, ai_day = ai_budget(state, now)
     if not args.mock:
         ai.max_calls = budget
         ai.day_counts = ai_day["models"]  # shared: counts are saved with the state
+        if getattr(ai, "gemma", None) is not None:
+            ai.gemma.day_counts = ai_day["models"]
         today = ", ".join(f"{m.replace('gemini-', '')} {ai_day['models'].get(m, 0)}/{config.model_daily_limit(m)}"
                           for m in config.GEMINI_MODELS if config.model_daily_limit(m) > 0)
         print(f"AI budget this run: {budget} answers (used today: {today})")
+        if getattr(ai, "gemma", None) is not None:
+            print(f"Backup Gemma ready: {ai_day['models'].get(ai.gemma.model, 0)}/"
+                  f"{config.model_daily_limit(ai.gemma.model)} used today")
         if backup is not None:
             backup.day_tokens = ai_day.get("groq_tokens", 0)
             print(f"Emergency backup (Groq) ready: {backup.day_tokens // 1000}K of {config.GROQ_DAILY_TOKENS // 1000}K tokens used today")
@@ -883,7 +914,13 @@ def main():
         by = f"{by}, Groq backup: {backup.ok_calls}"
         answers += backup.ok_calls
         t_in, t_out = t_in + backup.tokens_in, t_out + backup.tokens_out
-    fails = getattr(ai, "errors", 0) + (backup.errors if backup is not None else 0)
+    gm = getattr(ai, "gemma", None)
+    if gm is not None and gm.ok_calls:
+        by = f"{by}, Gemma: {gm.ok_calls}"
+        answers += gm.ok_calls
+        t_in, t_out = t_in + gm.tokens_in, t_out + gm.tokens_out
+    fails = (getattr(ai, "errors", 0) + (backup.errors if backup is not None else 0)
+             + (gm.errors if gm is not None else 0))
     print(f"Done in {took()[1:-1]}: {out['count']} stories in feed | AI answers {answers} ({by}), failed tries {fails} | "
           f"tokens in/out {t_in}/{t_out}")
 

@@ -52,11 +52,20 @@ MODEL_DAILY_LIMITS = {
     "gemini-3.1-flash-lite": _int("LIMIT_31_FLASH_LITE", 450),  # Google: 500/day
     "gemini-3.8-flash": _int("LIMIT_38_FLASH", 18),             # Google: 20/day
     "gemini-2.5-flash-lite": 0,                                 # shut down by Google; never used
+    "gemma-4-31b-it": _int("LIMIT_GEMMA", 1400),                # Google: about 1,500/day (see AI Studio)
 }
 
 
 # Emergency backup from another company (Groq), used only when every Gemini model is down or used up.
 # Free plan for openai/gpt-oss-120b: 1,000 requests/day, 200K tokens/day, 8K tokens/minute.
+# Second backup, before Groq: Gemma 4 (Google's open model) on the same free Gemini key.
+GEMMA_MODEL = os.environ.get("GEMMA_MODEL", "gemma-4-31b-it").strip()  # empty = do not use Gemma
+GEMMA_CALLS_PER_RUN = _int("GEMMA_CALLS_PER_RUN", 25)    # 1,400/day over 48 runs leaves room
+GEMMA_TOKENS_PER_MINUTE = _int("GEMMA_TOKENS_PER_MINUTE", 14000)  # reported free limit about 16K
+GEMMA_EDITOR_CALLS = 4         # of those, at most this many for the editor
+GEMMA_EDITOR_BATCH = 30        # headlines per editor call
+GEMMA_SUMMARY_BATCH = 3        # stories per brief call
+GEMMA_EXCERPT_CHARS = 1200     # source text per outlet
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
 GROQ_DAILY_TOKENS = _int("GROQ_DAILY_TOKENS", 180000)   # safety margin under 200K
 GROQ_TOKENS_PER_MINUTE = _int("GROQ_TOKENS_PER_MINUTE", 7000)  # safety margin under 8K

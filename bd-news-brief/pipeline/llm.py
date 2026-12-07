@@ -133,7 +133,7 @@ class Gemini:
                         idx, attempts = nxt, 3  # backup gets 1 try: if the main model is down, backups usually are too
                         continue
                     if self._first_usable() is None:
-                        print("  ! Gemini is down for every model right now; AI work waits for the next run")
+                        print("  ! every Gemini model is down right now")
                         self.exhausted = True
                         self.all_down = True
                     else:
@@ -150,6 +150,127 @@ class Gemini:
             print(f"  ! Gemini error {status}: {msg}")
             return None
         return None
+
+def _json_schema(schema):
+    """Gemini's schema style (type: "ARRAY") to plain JSON Schema (type: "array"), which Gemma reads."""
+    if isinstance(schema, dict):
+        return {k: (v.lower() if k == "type" and isinstance(v, str) else _json_schema(v)) for k, v in schema.items()}
+    if isinstance(schema, list):
+        return [_json_schema(v) for v in schema]
+    return schema
+
+
+class Gemma:
+    """Second backup: Google's open model Gemma 4, on the same free Gemini key. Used when every Gemini model is
+    down or used up, before Groq. Its own daily allowance (about 1,500 requests) and a per-minute token limit,
+    so calls are spaced out. Anything unexpected from Google turns it off for the run, and Groq takes over."""
+
+    def __init__(self):
+        self.key = os.environ.get("GEMINI_API_KEY", "").strip()
+        self.model = config.GEMMA_MODEL
+        self.calls = self.ok_calls = self.errors = 0
+        self.max_calls = config.GEMMA_CALLS_PER_RUN
+        self.tokens_in = self.tokens_out = 0
+        self.day_counts = {}         # shared with the saved state (same dict as Gemini's)
+        self.exhausted = False
+        self.last_error = False
+        self.used_model = None
+        self.recent = []             # (time, tokens) of the last minute, for pacing
+        self.mode = 0                # 0: schema + no thinking; 1: schema only; 2: plain JSON in the instructions
+        self.down_reason = ""
+
+    @property
+    def available(self):
+        return (bool(self.key) and bool(self.model) and not self.exhausted and self.ok_calls < self.max_calls
+                and self.errors < 3 and self.day_counts.get(self.model, 0) < config.model_daily_limit(self.model))
+
+    def _pace(self, need):
+        while True:
+            now = time.time()
+            self.recent = [(t, n) for t, n in self.recent if now - t < 60]
+            if not self.recent or sum(n for _, n in self.recent) + need <= config.GEMMA_TOKENS_PER_MINUTE:
+                return
+            time.sleep(max(1.0, 61 - (now - self.recent[0][0])))
+
+    def _body(self, system, prompt, schema, temperature):
+        if self.mode >= 2:
+            system = (system + "\n\nReply with JSON only, no other text: a JSON array with one item per input, "
+                      "each item having these fields: " + _schema_fields(schema))
+        gen = {"temperature": temperature}
+        if self.mode < 2:
+            gen["responseMimeType"] = "application/json"
+            gen["responseJsonSchema"] = _json_schema(schema)
+        if self.mode < 1:
+            gen["thinkingConfig"] = {"thinkingLevel": "minimal"}  # no long thinking: faster, fewer tokens
+        return {"systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": gen}
+
+    def _stop(self, why):
+        print(f"  ! Gemma {why}; Gemma is off for this run")
+        self.down_reason = why
+        self.exhausted = True
+        return None
+
+    def json(self, system, prompt, schema, temperature=0.3):
+        estimate = (len(system) + len(prompt)) // 3 + 1500  # rough tokens for Bangla text + answer
+        attempts = 0
+        self.last_error = False
+        while self.available:
+            self._pace(estimate)
+            self.calls += 1
+            self.day_counts[self.model] = self.day_counts.get(self.model, 0) + 1
+            status, data = Gemini._post(self, self.model, self._body(system, prompt, schema, temperature))
+            if status == 200:
+                usage = data.get("usageMetadata", {})
+                used = usage.get("totalTokenCount") or estimate
+                self.recent.append((time.time(), used))
+                self.tokens_in += usage.get("promptTokenCount", 0)
+                self.tokens_out += usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+                result = _parse(data)
+                if isinstance(result, dict) and isinstance(result.get("items"), list):
+                    result = result["items"]
+                if not isinstance(result, list):
+                    self.errors += 1
+                    self.last_error = True
+                    if self.mode < 2:
+                        self.mode = 2  # it answered but not in the right shape: ask for plain JSON instead
+                        continue
+                    return None
+                self.ok_calls += 1
+                self.used_model = self.model
+                return result
+            msg = json.dumps(data)[:300]
+            self.recent.append((time.time(), estimate))
+            if status == 400 and self.mode < 2:
+                self.mode += 1  # a setting Gemma does not take: try again with fewer settings
+                print(f"  ! Gemma did not accept a setting ({msg[:100]}); trying simpler request")
+                continue
+            if status == 404:
+                return self._stop(f"model {self.model} not found")
+            if status in (401, 403):
+                return self._stop(f"refused the request ({status})")
+            self.errors += 1
+            self.last_error = True
+            attempts += 1
+            if status == 429:
+                if "per day" in msg.lower() or "perday" in msg.lower():
+                    self.day_counts[self.model] = config.model_daily_limit(self.model)
+                    return self._stop("has used its free daily allowance")
+                if attempts >= 3:
+                    return self._stop("says too many requests")
+                print(f"  ! Gemma says too many requests; waiting {30 * attempts}s")
+                time.sleep(30 * attempts)
+                continue
+            if status in (0, 500, 502, 503, 504):
+                if attempts >= 2:
+                    return self._stop(f"error {status} twice (busy or down)")
+                print(f"  ! Gemma error {status}; retrying in 10s")
+                time.sleep(10)
+                continue
+            return self._stop(f"error {status}: {msg[:120]}")
+        return None
+
 
 GROQ_API = "https://api.groq.com/openai/v1/chat/completions"
 
