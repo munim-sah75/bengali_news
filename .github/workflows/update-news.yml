@@ -68,6 +68,18 @@ jobs:
           BOT_USER_AGENT: "BanglaNewsBriefBot/1.0 (+https://github.com/${{ github.repository }})"
         run: python -m pipeline.run --out site
 
+      - name: App version info
+        # app.json on the website tells the app about new versions. The app reads it instead of GitHub's
+        # API, which allows only 60 checks an hour per internet connection (shared by whole mobile networks).
+        if: ${{ !inputs.discover_only }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/releases/latest" \
+            --jq '{version: (.tag_name | ltrimstr("v")), notes: (.body | split("\n---")[0]), apk: "https://github.com/${{ github.repository }}/releases/latest/download/sarkotha.apk"}' \
+            > "$APP_DIR/site/app.json" && cat "$APP_DIR/site/app.json" || echo "no app release yet"
+
       - if: ${{ !inputs.discover_only }}
         uses: actions/upload-pages-artifact@v3
         with:

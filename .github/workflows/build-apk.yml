@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # to start a news update right after, so the website's app.json shows the new version
 
 concurrency:
   group: build-apk
@@ -80,3 +81,11 @@ jobs:
               --target "${{ github.sha }}" --latest
           fi
           echo "Download link: https://github.com/${GH_REPO}/releases/latest/download/sarkotha.apk"
+
+      - name: Tell the app about the new version
+        # the news update publishes app.json (version + what's new) on the website, which the app checks
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run update-news.yml
