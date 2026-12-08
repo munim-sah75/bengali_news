@@ -18,6 +18,10 @@ private val LightColors = lightColorScheme(
     onSurface = Color(0xFF1C1B19),
     surfaceVariant = Color(0xFFE4E0D8),
     onSurfaceVariant = Color(0xFF6B675F),
+    secondaryContainer = Color(0xFFD5EDE4),   // selected menu row
+    onSecondaryContainer = Color(0xFF0B4F39),
+    surfaceContainerLow = Color(0xFFFFFFFF),  // side menu background
+    surfaceContainerHigh = Color(0xFFFFFFFF), // dialogs
 )
 
 private val DarkColors = darkColorScheme(
@@ -31,12 +35,28 @@ private val DarkColors = darkColorScheme(
     onSurface = Color(0xFFEEEBE4),
     surfaceVariant = Color(0xFF2E2C28),
     onSurfaceVariant = Color(0xFFA29D93),
+    secondaryContainer = Color(0xFF1D3B30),   // selected menu row
+    onSecondaryContainer = Color(0xFFB8EBD6),
+    surfaceContainerLow = Color(0xFF1E1D1A),  // side menu background
+    surfaceContainerHigh = Color(0xFF26251F), // dialogs
 )
 
+/** Theme choices in Settings. */
+const val THEME_PHONE = 0
+const val THEME_LIGHT = 1
+const val THEME_DARK = 2
+
 @Composable
-fun SarkothaTheme(content: @Composable () -> Unit) {
+fun isDark(mode: Int): Boolean = when (mode) {
+    THEME_LIGHT -> false
+    THEME_DARK -> true
+    else -> isSystemInDarkTheme()
+}
+
+@Composable
+fun SarkothaTheme(mode: Int = THEME_PHONE, content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = if (isSystemInDarkTheme()) DarkColors else LightColors,
+        colorScheme = if (isDark(mode)) DarkColors else LightColors,
         content = content,
     )
 }

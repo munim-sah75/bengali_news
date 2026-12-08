@@ -12,7 +12,8 @@ download, dark mode, and a notice when a newer app version is published.
 
 - News, sources, briefs, categories: change the news pipeline; the app shows it on the next refresh.
 - The app's look or features: change files in this folder and raise the version in `app/build.gradle.kts`
-  (versionCode +1 and a new versionName). GitHub builds the new APK, and the app tells users about it.
+  (versionCode +1 and a new versionName). Write what changed in `whats-new.txt`: it becomes the release
+  text, and the app shows it when it tells users about the new version. GitHub builds the new APK.
 
 ## Build (no Android Studio needed)
 

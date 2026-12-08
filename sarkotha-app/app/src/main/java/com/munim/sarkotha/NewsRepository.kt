@@ -15,6 +15,12 @@ const val FEED_URL = "https://munim-sah75.github.io/bengali_news/news.json"
 const val RELEASES_API = "https://api.github.com/repos/munim-sah75/bengali_news/releases/latest"
 const val APK_URL = "https://github.com/munim-sah75/bengali_news/releases/latest/download/sarkotha.apk"
 
+/** Feedback goes to the owner's Google Form (answers appear under Responses in the form). */
+const val FEEDBACK_FORM = "https://docs.google.com/forms/d/e/1FAIpQLSeSiZpWetFXmenARwjB1h0A4ojsmy180KQ14i6J1dkWvIyZkg/formResponse"
+const val FORM_MESSAGE = "entry.1275882352"  // মতামত
+const val FORM_CONTACT = "entry.1882468586"  // যোগাযোগ
+const val FORM_APP_INFO = "entry.724314234"  // অ্যাপ তথ্য
+
 /** "0.0.10" > "0.0.9": compares version numbers part by part. */
 fun isNewer(remote: String, local: String): Boolean {
     val r = remote.trim().removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
@@ -57,8 +63,30 @@ class NewsRepository(context: Context) {
         }
     }
 
-    /** The newest published app version, like "0.0.2", or null if it cannot be checked right now. */
-    suspend fun latestAppVersion(): String? = withContext(Dispatchers.IO) {
+    /** Sends feedback to the Google Form. True when it arrived. */
+    suspend fun sendFeedback(message: String, contact: String, appInfo: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            fun enc(v: String) = java.net.URLEncoder.encode(v, "UTF-8")
+            val body = "$FORM_MESSAGE=${enc(message)}&$FORM_CONTACT=${enc(contact)}&$FORM_APP_INFO=${enc(appInfo)}"
+            val conn = URL(FEEDBACK_FORM).openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 15_000
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            try {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** The newest published app version ("0.0.4") and its "what's new" text, or null if it cannot be checked. */
+    suspend fun latestRelease(): Pair<String, String>? = withContext(Dispatchers.IO) {
         try {
             val conn = URL(RELEASES_API).openConnection() as HttpURLConnection
             conn.connectTimeout = 10_000
@@ -68,7 +96,11 @@ class NewsRepository(context: Context) {
             try {
                 if (conn.responseCode != 200) return@withContext null
                 val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                org.json.JSONObject(text).optString("tag_name", "").takeIf { it.isNotBlank() }
+                val release = org.json.JSONObject(text)
+                val tag = release.optString("tag_name", "")
+                // the release text is the app's whats-new.txt, then a "---" line and install help (not shown)
+                val notes = release.optString("body", "").replace("\r", "").substringBefore("\n---").trim()
+                if (tag.isBlank()) null else tag.removePrefix("v") to notes
             } finally {
                 conn.disconnect()
             }

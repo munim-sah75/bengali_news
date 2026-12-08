@@ -8,10 +8,14 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,6 +27,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,9 +41,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -48,16 +57,21 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +81,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -81,14 +99,41 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val vm: NewsViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
+        // keep the logo up while the very first news loads (at most 1.5 s); with saved news it goes at once
+        val shownAt = System.currentTimeMillis()
+        splash.setKeepOnScreenCondition {
+            vm.state.value.feed == null && System.currentTimeMillis() - shownAt < 1500
+        }
         enableEdgeToEdge()
         setContent {
-            SarkothaTheme {
-                NewsScreen()
+            val state by vm.state.collectAsState()
+            val dark = isDark(state.themeMode)
+            DisposableEffect(dark) {
+                // status bar and navigation bar icons readable in the chosen theme
+                val clear = android.graphics.Color.TRANSPARENT
+                val style = if (dark) SystemBarStyle.dark(clear) else SystemBarStyle.light(clear, clear)
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+                onDispose {}
+            }
+            SarkothaTheme(state.themeMode) {
+                NewsScreen(vm)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        vm.onShown()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        vm.onHidden()
     }
 }
 
@@ -147,6 +192,8 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
     val context = LocalContext.current
     val feed = state.feed
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showWhatsNew by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     val usedCategories = remember(feed) {
@@ -171,8 +218,44 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         pagerState.scrollToPage(0)
     }
 
-    BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+    // ---- start from the newest story; offer a button back to where the reader was
+    val prefs = remember { context.getSharedPreferences("reading", Context.MODE_PRIVATE) }
+    val lastReadAtStart = remember { prefs.getString("last_read", null) } // from the previous visit
+    var resumeId by rememberSaveable { mutableStateOf<String?>(null) }  // the story to go back to
+    var handledTop by rememberSaveable { mutableIntStateOf(0) }         // so turning the phone does not jump
+    var pendingTop by remember { mutableStateOf(false) }        // new stories may still arrive on top
+    val dragged by pagerState.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(dragged) {
+        if (dragged) pendingTop = false // the reader is moving: never pull them back up
+    }
+    LaunchedEffect(state.topRequest) {
+        if (state.topRequest <= handledTop) return@LaunchedEffect
+        val firstTime = handledTop == 0
+        handledTop = state.topRequest
+        val page = pagerState.currentPage
+        val here = stories.getOrNull(page)?.id
+        when {
+            page >= 2 && here != null -> resumeId = here                  // refresh or coming back: from here
+            firstTime && resumeId == null -> resumeId = lastReadAtStart   // app just opened
+        }
+        pagerState.scrollToPage(0)
+        pendingTop = true
+    }
+    LaunchedEffect(feed) {
+        if (pendingTop) pagerState.scrollToPage(0) // fresh news arrived: the newest story is now first
+    }
+    LaunchedEffect(pagerState.currentPage) {
+        if (pagerState.currentPage >= 3) resumeId = null // 3 swipes in: the reader has moved on
+    }
+    LaunchedEffect(pagerState.settledPage, stories) {
+        val id = stories.getOrNull(pagerState.settledPage)?.id
+        if (id != null && resumeId == null) prefs.edit().putString("last_read", id).apply()
+    }
+    val resumeIndex = resumeId?.let { id -> stories.indexOfFirst { it.id == id } } ?: -1
 
+    BackHandler(enabled = drawerState.isOpen && !showSettings) { scope.launch { drawerState.close() } }
+
+    Box(Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         gesturesEnabled = drawerState.isOpen, // no side swipe while reading: it would fight the story swipe
@@ -188,6 +271,10 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                     onCategory = { vm.selectCategory(it); scope.launch { drawerState.close() } },
                     onSort = { latest ->
                         if (latest != state.sortLatest) vm.toggleSort()
+                        scope.launch { drawerState.close() }
+                    },
+                    onSettings = {
+                        showSettings = true
                         scope.launch { drawerState.close() }
                     },
                 )
@@ -243,9 +330,20 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
             val newVersion = state.newVersion
             if (newVersion != null) {
                 Banner(
-                    "সারকথার নতুন সংস্করণ (" + bnVersion(newVersion) + ") এসেছে। ডাউনলোড করতে চাপুন।",
+                    "সারকথার নতুন সংস্করণ (" + bnVersion(newVersion) + ") এসেছে। কী নতুন দেখতে চাপুন।",
                     strong = true,
-                ) { openUrl(context, APK_URL) }
+                ) { showWhatsNew = true }
+            }
+            if (resumeIndex >= 2 && pagerState.currentPage < 3) {
+                Banner(
+                    "↩ আগের পড়া খবরে ফিরে যান (" + bn(resumeIndex + 1) + " / " + bn(stories.size) + ")",
+                    strong = true,
+                ) {
+                    val target = resumeIndex
+                    resumeId = null
+                    pendingTop = false
+                    scope.launch { pagerState.scrollToPage(target) }
+                }
             }
             val error = state.error
             if (error != null) Banner(error, strong = false) {}
@@ -253,6 +351,45 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         }
     }
 
+    }
+
+    val update = state.newVersion
+    if (showWhatsNew && update != null) {
+        AlertDialog(
+            onDismissRequest = { showWhatsNew = false },
+            title = { Text("নতুন সংস্করণ " + bnVersion(update), fontWeight = FontWeight.Bold) },
+            text = {
+                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                    Text(
+                        state.newVersionNotes.ifBlank { "নতুন সংস্করণে কিছু উন্নতি ও সংশোধন আছে।" },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "ডাউনলোড শেষ হলে ফাইলটি খুলে ইনস্টল করুন। আগের সংস্করণের ওপরেই বসবে।",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showWhatsNew = false; openUrl(context, APK_URL) }) { Text("ডাউনলোড") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { showWhatsNew = false }) { Text("পরে") }
+            },
+        )
+    }
+
+    if (showSettings) {
+        BackHandler { showSettings = false }
+        SettingsScreen(
+            themeMode = state.themeMode,
+            onTheme = vm::setTheme,
+            onFeedback = { message, contact, done -> vm.sendFeedback(message, contact, done) },
+            onClose = { showSettings = false },
+        )
+    }
     }
 }
 
@@ -473,26 +610,39 @@ private fun MenuList(
     generatedAt: Long,
     onCategory: (String) -> Unit,
     onSort: (Boolean) -> Unit,
+    onSettings: () -> Unit,
 ) {
     val type = MaterialTheme.typography
     val colors = MaterialTheme.colorScheme
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+    Column(
+        Modifier
+            .weight(1f)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp, vertical = 12.dp),
     ) {
-        Text(
-            text = buildAnnotatedString {
-                append("সার")
-                withStyle(SpanStyle(color = colors.primary)) { append("কথা") }
-            },
-            style = type.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 12.dp),
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
+        ) {
+            Text(
+                text = buildAnnotatedString {
+                    append("সার")
+                    withStyle(SpanStyle(color = colors.primary)) { append("কথা") }
+                },
+                style = type.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.weight(1f))
+            AppLogo(44)
+        }
         SectionTitle("সাজানো")
         MenuRow("সর্বশেষ খবর আগে", sortLatest, null) { onSort(true) }
         MenuRow("গুরুত্বপূর্ণ খবর আগে", !sortLatest, null) { onSort(false) }
@@ -510,6 +660,16 @@ private fun MenuList(
                 modifier = Modifier.padding(start = 16.dp, top = 16.dp),
             )
         }
+    }
+    // pinned at the bottom of the menu
+    HorizontalDivider(color = colors.surfaceVariant)
+    NavigationDrawerItem(
+        icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+        label = { Text("সেটিংস", fontSize = 16.sp) },
+        selected = false,
+        onClick = onSettings,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+    )
     }
 }
 
@@ -604,6 +764,254 @@ private fun RetryBox(onRetry: () -> Unit) {
             Button(onClick = onRetry, modifier = Modifier.padding(top = 12.dp)) {
                 Text("আবার চেষ্টা করুন")
             }
+        }
+    }
+}
+
+
+/** The app icon (green square with the brief and সার / কথা), for use inside the app. */
+@Composable
+fun AppLogo(sizeDp: Int) {
+    Box(
+        Modifier
+            .size(sizeDp.dp)
+            .clip(RoundedCornerShape((sizeDp * 0.26f).dp))
+            .background(Color(0xFF0B6E4F)),
+        contentAlignment = Alignment.Center,
+    ) {
+        // the drawing is made for a 108-unit box of which the middle 72 is shown
+        Image(
+            painter = painterResource(R.drawable.ic_launcher_foreground),
+            contentDescription = "সারকথা",
+            modifier = Modifier.requiredSize((sizeDp * 1.5f).dp),
+        )
+    }
+}
+
+@Composable
+private fun SettingsScreen(
+    themeMode: Int,
+    onTheme: (Int) -> Unit,
+    onFeedback: (message: String, contact: String, done: (Boolean) -> Unit) -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    var writing by rememberSaveable { mutableStateOf(false) }
+    if (writing) {
+        BackHandler { writing = false }
+        FeedbackScreen(onSend = onFeedback, onClose = { writing = false })
+        return
+    }
+    Surface(color = colors.background, modifier = Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(8.dp)) {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "ফিরে যান", tint = colors.onBackground)
+                }
+                Text("সেটিংস", style = type.titleLarge, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            }
+
+            SettingsCard("থিম") {
+                listOf(
+                    THEME_PHONE to "ফোনের সেটিং অনুযায়ী",
+                    THEME_LIGHT to "লাইট (হালকা)",
+                    THEME_DARK to "ডার্ক (গাঢ়)",
+                ).forEach { (mode, label) ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onTheme(mode) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        RadioButton(selected = themeMode == mode, onClick = { onTheme(mode) })
+                        Text(label, style = type.bodyLarge, color = colors.onSurface)
+                    }
+                }
+            }
+
+            SettingsCard("মতামত") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { writing = true }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                ) {
+                    Text("মতামত বা সমস্যা জানান", style = type.bodyLarge, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                    Text(
+                        "কী ভালো লাগল, কী বদলানো দরকার, বা কোনো ভুল চোখে পড়লে লিখে পাঠান।",
+                        style = type.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 24.dp, top = 24.dp, bottom = 24.dp),
+            ) {
+                AppLogo(32)
+                Text(
+                    "সারকথা · সংস্করণ " + bnVersion(BuildConfig.VERSION_NAME),
+                    style = type.labelMedium,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 10.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(title: String, content: @Composable () -> Unit) {
+    Text(
+        title,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 6.dp),
+    )
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+    ) {
+        Column(Modifier.padding(vertical = 6.dp)) { content() }
+    }
+}
+
+
+/** Feedback box: the message goes straight to the owner's Google Form. No email or account needed. */
+@Composable
+private fun FeedbackScreen(
+    onSend: (message: String, contact: String, done: (Boolean) -> Unit) -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    var message by rememberSaveable { mutableStateOf("") }
+    var contact by rememberSaveable { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    var sent by rememberSaveable { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    Surface(color = colors.background, modifier = Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(8.dp)) {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "ফিরে যান", tint = colors.onBackground)
+                }
+                Text("মতামত", style = type.titleLarge, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            }
+            if (sent) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(32.dp),
+                ) {
+                    Text("ধন্যবাদ!", style = type.headlineSmall, fontWeight = FontWeight.Bold, color = colors.primary)
+                    Text(
+                        "আপনার মতামত পৌঁছেছে। সারকথাকে আরও ভালো করতে এটি কাজে লাগবে।",
+                        style = type.bodyLarge,
+                        color = colors.onBackground,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                    Button(onClick = onClose, modifier = Modifier.padding(top = 20.dp)) { Text("ঠিক আছে") }
+                }
+                return@Column
+            }
+            Text(
+                "কী ভালো লাগল, কী বদলানো দরকার, কোনো খবরে ভুল চোখে পড়ল কি না, লিখে পাঠান।",
+                style = type.bodyMedium,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+            )
+            OutlinedTextField(
+                value = message,
+                onValueChange = { message = it; failed = false },
+                label = { Text("আপনার মতামত") },
+                minLines = 5,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            OutlinedTextField(
+                value = contact,
+                onValueChange = { contact = it },
+                label = { Text("যোগাযোগ (ঐচ্ছিক)") },
+                placeholder = { Text("উত্তর চাইলে ফোন, ইমেইল বা ফেসবুক") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            if (failed) {
+                Text(
+                    "পাঠানো যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন। আপনার লেখা মুছে যায়নি।",
+                    style = type.bodyMedium,
+                    color = colors.error,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
+                )
+            }
+            Button(
+                enabled = message.isNotBlank() && !sending,
+                onClick = {
+                    sending = true
+                    failed = false
+                    onSend(message, contact) { ok ->
+                        sending = false
+                        if (ok) sent = true else failed = true
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                if (sending) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = colors.onPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                } else {
+                    Text("পাঠান", fontSize = 16.sp)
+                }
+            }
+            Text(
+                "অ্যাপের সংস্করণ ও ফোনের মডেল সঙ্গে যাবে, যাতে সমস্যা খুঁজে পাওয়া সহজ হয়।",
+                style = type.labelSmall,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp),
+            )
         }
     }
 }

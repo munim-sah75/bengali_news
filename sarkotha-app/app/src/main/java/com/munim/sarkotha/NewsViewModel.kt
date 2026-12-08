@@ -16,7 +16,13 @@ data class UiState(
     val category: String = ALL,
     val sortLatest: Boolean = true,
     val newVersion: String? = null, // set when a newer app version is published
+    val newVersionNotes: String = "", // its "what's new" text
+    val topRequest: Int = 0,        // goes up each time the list should jump to the newest story
+    val themeMode: Int = THEME_PHONE,
 )
+
+/** Coming back to the app after this long counts as a new visit: fresh news, from the top. */
+private const val NEW_VISIT_MS = 10 * 60 * 1000L
 
 const val ALL = "all"
 
@@ -26,23 +32,41 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState(feed = repo.cached()))
     val state: StateFlow<UiState> = _state.asStateFlow()
 
+    private var hiddenAt = 0L
+    private val settings = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
+
     init {
+        _state.update { it.copy(themeMode = settings.getInt("theme", THEME_PHONE)) }
         refresh()
         checkForUpdate()
     }
 
+    /** The app went to the background (home button, another app, a news link). */
+    fun onHidden() {
+        hiddenAt = System.currentTimeMillis()
+    }
+
+    /** The app is visible again: after a long break, show the newest news from the top. */
+    fun onShown() {
+        if (hiddenAt > 0L && System.currentTimeMillis() - hiddenAt >= NEW_VISIT_MS) {
+            refresh()
+            checkForUpdate()
+        }
+        hiddenAt = 0L
+    }
+
     private fun checkForUpdate() {
         viewModelScope.launch {
-            val latest = repo.latestAppVersion() ?: return@launch
+            val (latest, notes) = repo.latestRelease() ?: return@launch
             if (isNewer(latest, BuildConfig.VERSION_NAME)) {
-                _state.update { it.copy(newVersion = latest.removePrefix("v")) }
+                _state.update { it.copy(newVersion = latest, newVersionNotes = notes) }
             }
         }
     }
 
     fun refresh() {
         if (_state.value.refreshing) return
-        _state.update { it.copy(refreshing = true, error = null) }
+        _state.update { it.copy(refreshing = true, error = null, topRequest = it.topRequest + 1) }
         viewModelScope.launch {
             try {
                 val feed = repo.fetch()
@@ -53,6 +77,18 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /** Sends feedback in the background; `done` gets true when it arrived. */
+    fun sendFeedback(message: String, contact: String, done: (Boolean) -> Unit) {
+        val info = "সারকথা " + BuildConfig.VERSION_NAME + " · Android " + android.os.Build.VERSION.RELEASE +
+            " · " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+        viewModelScope.launch { done(repo.sendFeedback(message.trim(), contact.trim(), info)) }
+    }
+
+    fun setTheme(mode: Int) {
+        settings.edit().putInt("theme", mode).apply()
+        _state.update { it.copy(themeMode = mode) }
     }
 
     fun selectCategory(id: String) {
