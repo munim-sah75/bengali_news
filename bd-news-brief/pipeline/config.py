@@ -95,6 +95,11 @@ OVH_CALLS_PER_RUN = _int("OVH_CALLS_PER_RUN", 12)
 ZAI_URL = "https://api.z.ai/api/paas/v4/chat/completions"
 ZAI_MODELS = ["glm-4.7-flash", "glm-4.5-flash"]
 ZAI_CALLS_PER_RUN = _int("ZAI_CALLS_PER_RUN", 20)
+# OpenRouter: free models (IDs ending ":free"), 50 requests a day in total, failed ones included; key in the
+# OPENROUTER_API_KEY secret. "openrouter/free" picks whichever free model is available. Last backup, after Groq.
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODELS = ["openrouter/free"]
+OPENROUTER_CALLS_PER_RUN = _int("OPENROUTER_CALLS_PER_RUN", 6)  # 50 a day: enough for several outage runs
 GROQ_REWRITE_IMPORTANCE = 6    # briefs from the backup with at least this importance are rewritten by Gemini later
 
 

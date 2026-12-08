@@ -323,7 +323,10 @@ def pick_ai(ai, backup):
     the one before is out for this run. None = stop AI work."""
     if not gemini_out(ai):
         return ai if ai.available else None
-    for helper in list(getattr(ai, "helpers", [])) + [backup]:
+    helpers = list(getattr(ai, "helpers", []))
+    order = ([h for h in helpers if not getattr(h, "after_groq", False)] + [backup]
+             + [h for h in helpers if getattr(h, "after_groq", False)])
+    for helper in order:
         if helper is not None and helper.available:
             return helper
     return None
@@ -341,7 +344,7 @@ def role(ai, backup, client):
                 batch=config.SUMMARY_BATCH, chars=config.EXCERPT_CHARS, outlets=None, all_existing=True)
 
 
-BACKUP_TAGS = ("backup", "gemma", "mistral", "ovh", "zai")  # briefs from these are rewritten by Gemini later if important
+BACKUP_TAGS = ("backup", "gemma", "mistral", "ovh", "zai", "openrouter")  # briefs from these are rewritten by Gemini later if important
 
 
 def handed_over(ai, backup, client):

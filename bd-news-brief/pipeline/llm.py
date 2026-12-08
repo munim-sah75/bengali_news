@@ -365,6 +365,7 @@ class Compat:
         self.last_sent = {}             # model -> time of its last request (spacing for per-model limits)
         self.json_mode = True           # ask for a JSON answer; dropped if the service does not take it
         self.reasoning = reasoning      # gpt-oss: "reasoning_effort": low keeps answers fast
+        self.after_groq = False         # True: tried only after Groq too (a small daily allowance)
 
     @property
     def model(self):
@@ -509,6 +510,12 @@ def make_helpers():
         [config.MISTRAL_MODEL] + list(config.MISTRAL_BACKUP_MODELS), config.MISTRAL_CALLS_PER_RUN, gap=1.2,
         role=small("backup Mistral", "mistral", config.MISTRAL_EDITOR_BATCH, config.MISTRAL_EDITOR_CALLS,
                    config.MISTRAL_SUMMARY_BATCH, config.MISTRAL_EXCERPT_CHARS, None, True)))
+    last = Compat(
+        "OpenRouter", "openrouter", config.OPENROUTER_URL, "OPENROUTER_API_KEY", config.OPENROUTER_MODELS,
+        config.OPENROUTER_CALLS_PER_RUN, gap=4,
+        role=small("backup OpenRouter", "openrouter", 30, 1, 4, 1200, 2, False))
+    last.after_groq = True
+    helpers.append(last)
     return [h for h in helpers if h.ready]
 
 
