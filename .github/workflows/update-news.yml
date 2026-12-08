@@ -64,6 +64,7 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
           STATE_URL: ${{ steps.pages.outputs.base_url }}/state.json
           BOT_USER_AGENT: "BanglaNewsBriefBot/1.0 (+https://github.com/${{ github.repository }})"
         run: python -m pipeline.run --out site
