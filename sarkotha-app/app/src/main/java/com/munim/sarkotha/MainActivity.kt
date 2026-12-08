@@ -104,10 +104,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
-        // keep the logo up while the very first news loads (at most 1.5 s); with saved news it goes at once
+        // the logo stays at least 0.99 s, and up to 1.5 s while the very first news is still loading
         val shownAt = System.currentTimeMillis()
         splash.setKeepOnScreenCondition {
-            vm.state.value.feed == null && System.currentTimeMillis() - shownAt < 1500
+            val elapsed = System.currentTimeMillis() - shownAt
+            elapsed < 990 || (vm.state.value.feed == null && elapsed < 1500)
         }
         enableEdgeToEdge()
         setContent {
