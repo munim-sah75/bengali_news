@@ -30,7 +30,8 @@ class Gemini:
         self.max_errors = 12     # failed tries allowed per run, so an unstable Gemini cannot stall a run
         self.down = set()        # models that kept failing in this run: later batches skip them
         self.last_error = False  # True when the last request failed because of Gemini trouble
-        self.day_counts = {}     # model -> requests sent today (shared with the saved state)
+        self.day_counts = {}     # model -> answers received today (shared with the saved state)
+        self.times = []          # seconds each successful answer took (for the log)
         self.answered_by = {}    # model -> answers this run (for the log)
         self.quick = False       # True when Gemini was down in a recent run: fewer retries, less waiting
         self.all_down = False    # True when every model failed in this run
@@ -88,9 +89,13 @@ class Gemini:
         while self.available and idx is not None:
             model = self.models[idx]
             self.calls += 1
-            self.day_counts[model] = self.day_counts.get(model, 0) + 1
+            started = time.time()
             status, data = self._post(model, body)
             if status == 200:
+                # only answers count toward the daily allowance: Google does not seem to count "busy" refusals,
+                # and if it does, its own "daily limit" reply (429) still switches to the next model
+                self.day_counts[model] = self.day_counts.get(model, 0) + 1
+                self.times.append(time.time() - started)
                 self.ok_calls += 1
                 self.last_error = False
                 self.used_model = model
@@ -177,6 +182,7 @@ class Gemma:
         self.used_model = None
         self.recent = []             # (time, tokens) of the last minute, for pacing
         self.mode = 0                # 0: schema + no thinking; 1: schema only; 2: plain JSON in the instructions
+        self.times = []              # seconds each successful answer took (for the log)
         self.down_reason = ""
 
     @property
@@ -219,9 +225,11 @@ class Gemma:
         while self.available:
             self._pace(estimate)
             self.calls += 1
-            self.day_counts[self.model] = self.day_counts.get(self.model, 0) + 1
+            started = time.time()
             status, data = Gemini._post(self, self.model, self._body(system, prompt, schema, temperature))
             if status == 200:
+                self.day_counts[self.model] = self.day_counts.get(self.model, 0) + 1  # answers only
+                self.times.append(time.time() - started)
                 usage = data.get("usageMetadata", {})
                 used = usage.get("totalTokenCount") or estimate
                 self.recent.append((time.time(), used))
@@ -592,3 +600,14 @@ class MockLLM:
                         "summary": "এটি পরীক্ষামূলক সারাংশ। এখানে মূল ঘটনার সংক্ষিপ্ত বিবরণ থাকবে। বিস্তারিত মূল সংবাদে।",
                         "category": "", "skip": False})
         return out
+
+
+def timing_note(name, times):
+    """One log line: how long answers took, to see whether a shorter wait limit would be safe."""
+    if not times:
+        return ""
+    t = sorted(times)
+    mid = t[len(t) // 2]
+    over = sum(1 for x in t if x > 60)
+    return (f"{name} answer times: typical {mid:.0f}s, slowest {t[-1]:.0f}s ({len(t)} answers"
+            + (f"; {over} took over 60s" if over else "") + ")")

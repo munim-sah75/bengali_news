@@ -943,6 +943,10 @@ def main():
             t_in, t_out = t_in + helper.tokens_in, t_out + helper.tokens_out
     print(f"Done in {took()[1:-1]}: {out['count']} stories in feed | AI answers {answers} ({by}), failed tries {fails} | "
           f"tokens in/out {t_in}/{t_out}")
+    for name, client in (("Gemini", ai), ("Gemma", getattr(ai, "gemma", None))):
+        note = llm.timing_note(name, getattr(client, "times", []) if client is not None else [])
+        if note:
+            print("  " + note)
 
 if __name__ == "__main__":
     main()
