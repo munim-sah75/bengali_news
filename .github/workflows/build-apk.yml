@@ -63,13 +63,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="v$APP_VERSION"
-          notes="সারকথা $APP_VERSION. Download sarkotha.apk on your phone and install it. (build ${{ github.run_number }})"
+          # release text = the app folder's whats-new.txt (the app shows it in its update window),
+          # then a "---" line and install help (only on the GitHub page)
+          {
+            if [ -f "$APP_DIR/whats-new.txt" ]; then cat "$APP_DIR/whats-new.txt"; else echo "Improvements and fixes."; fi
+            echo
+            echo "---"
+            echo "Install: download sarkotha.apk on your phone and open it. It installs over the previous version. (build ${{ github.run_number }})"
+          } > notes.md
           if gh release view "$tag" >/dev/null 2>&1; then
-            # same version built again: replace the APK
+            # same version built again: replace the APK and the text
             gh release upload "$tag" sarkotha.apk --clobber
-            gh release edit "$tag" --notes "$notes" --latest
+            gh release edit "$tag" --notes-file notes.md --latest
           else
-            gh release create "$tag" sarkotha.apk --title "সারকথা $APP_VERSION" --notes "$notes" \
+            gh release create "$tag" sarkotha.apk --title "সারকথা $APP_VERSION" --notes-file notes.md \
               --target "${{ github.sha }}" --latest
           fi
           echo "Download link: https://github.com/${GH_REPO}/releases/latest/download/sarkotha.apk"
