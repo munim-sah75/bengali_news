@@ -201,9 +201,17 @@ def collect(sources, state, now, report):
             info.pop("notes", None)
         return src, info, keep, notes
 
+    def safe_work(src):
+        # one website misbehaving in an unexpected way must never stop the whole run
+        try:
+            return work(src)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! {src['id']}: unexpected problem ({type(e).__name__}: {str(e)[:120]}); skipped this run")
+            return src, dict(state["feeds"].get(src["id"], {})), [], []
+
     new_urls = []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for src, info, items, notes in pool.map(work, sources):
+        for src, info, items, notes in pool.map(safe_work, sources):
             state["feeds"][src["id"]] = info
             added = 0
             for it in items:

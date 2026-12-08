@@ -3,6 +3,7 @@
 For offline tests set FIXTURE_DIR to a folder holding index.json ({url: filename}).
 """
 import gzip
+import http.client
 import json
 import os
 import threading
@@ -83,7 +84,10 @@ def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
         })
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = r.read(max_bytes)
+                try:
+                    data = r.read(max_bytes)
+                except http.client.IncompleteRead as e:
+                    data = e.partial  # the site cut the transfer short: keep the part that arrived
                 if r.headers.get("Content-Encoding", "").lower() == "gzip" or data[:2] == b"\x1f\x8b":
                     # decompressobj keeps whatever arrived if the transfer was cut off part-way
                     data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data)
@@ -91,7 +95,7 @@ def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
                 return 200, data.decode(charset, errors="replace")
         except HTTPError as e:
             return e.code, None
-        except (URLError, TimeoutError, OSError, ValueError, EOFError, zlib.error) as e:
+        except (URLError, TimeoutError, OSError, ValueError, EOFError, zlib.error, http.client.HTTPException) as e:
             if isinstance(e, (URLError, TimeoutError, OSError)) and not isinstance(e, HTTPError):
                 _host_fails[host] = _host_fails.get(host, 0) + 1
                 if _host_fails[host] == MAX_HOST_FAILS:
