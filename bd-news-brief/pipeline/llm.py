@@ -156,6 +156,42 @@ class Gemini:
             return None
         return None
 
+def _loads_json(text):
+    """JSON from a model's text answer: tolerates ```json fences, <think>...</think> notes and extra words."""
+    if not isinstance(text, str):
+        return None
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        m = re.search(r"\{.*\}|\[.*\]", text, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except ValueError:
+                return None
+    return None
+
+
+def _items(obj):
+    """The list of answers inside a JSON reply: a list itself, {"items": [...]}, or the one list in an object."""
+    if isinstance(obj, list):
+        return obj
+    if isinstance(obj, dict):
+        if isinstance(obj.get("items"), list):
+            return obj["items"]
+        lists = [v for v in obj.values() if isinstance(v, list)]
+        if len(lists) == 1:
+            return lists[0]
+    return None
+
+
+def _role(name, tag, ed_batch, ed_calls, batch, chars, outlets, all_existing):
+    """How much work a backup gets per request (used by run.py)."""
+    return dict(name=name, tag=tag, ed_batch=ed_batch, ed_calls=ed_calls, batch=batch, chars=chars,
+                outlets=outlets, all_existing=all_existing)
+
+
 def _json_schema(schema):
     """Gemini's schema style (type: "ARRAY") to plain JSON Schema (type: "array"), which Gemma reads."""
     if isinstance(schema, dict):
@@ -170,9 +206,13 @@ class Gemma:
     down or used up, before Groq. Its own daily allowance (about 1,500 requests) and a per-minute token limit,
     so calls are spaced out. Anything unexpected from Google turns it off for the run, and Groq takes over."""
 
-    def __init__(self):
+    def __init__(self, model=None):
         self.key = os.environ.get("GEMINI_API_KEY", "").strip()
-        self.model = config.GEMMA_MODEL
+        self.model = model or config.GEMMA_MODEL
+        size = "26B" if "26b" in self.model else "31B" if "31b" in self.model else ""
+        self.label = ("Gemma " + size).strip()
+        self.role = _role("backup " + self.label, "gemma", config.GEMMA_EDITOR_BATCH, config.GEMMA_EDITOR_CALLS,
+                          config.GEMMA_SUMMARY_BATCH, config.GEMMA_EXCERPT_CHARS, 2, False)
         self.calls = self.ok_calls = self.errors = 0
         self.max_calls = config.GEMMA_CALLS_PER_RUN
         self.tokens_in = self.tokens_out = 0
@@ -212,8 +252,16 @@ class Gemma:
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 "generationConfig": gen}
 
+    @property
+    def ready(self):
+        return bool(self.key) and bool(self.model)
+
+    def ready_line(self, ai_day):
+        return (f"Backup {self.label} ready: {ai_day['models'].get(self.model, 0)}/"
+                f"{config.model_daily_limit(self.model)} used today")
+
     def _stop(self, why):
-        print(f"  ! Gemma {why}; Gemma is off for this run")
+        print(f"  ! {self.label} {why}; it is off for this run")
         self.down_reason = why
         self.exhausted = True
         return None
@@ -252,7 +300,7 @@ class Gemma:
             self.recent.append((time.time(), estimate))
             if status == 400 and self.mode < 2:
                 self.mode += 1  # a setting Gemma does not take: try again with fewer settings
-                print(f"  ! Gemma did not accept a setting ({msg[:100]}); trying simpler request")
+                print(f"  ! {self.label} did not accept a setting ({msg[:100]}); trying simpler request")
                 continue
             if status == 404:
                 return self._stop(f"model {self.model} not found")
@@ -267,13 +315,13 @@ class Gemma:
                     return self._stop("has used its free daily allowance")
                 if attempts >= 3:
                     return self._stop("says too many requests")
-                print(f"  ! Gemma says too many requests; waiting {30 * attempts}s")
+                print(f"  ! {self.label} says too many requests; waiting {30 * attempts}s")
                 time.sleep(30 * attempts)
                 continue
             if status in (0, 500, 502, 503, 504):
                 if attempts >= 2:
                     return self._stop(f"error {status} twice (busy or down)")
-                print(f"  ! Gemma error {status}; retrying in 10s")
+                print(f"  ! {self.label} error {status}; retrying in 10s")
                 time.sleep(10)
                 continue
             return self._stop(f"error {status}: {msg[:120]}")
@@ -296,40 +344,49 @@ def _schema_fields(schema):
     return "; ".join(out)
 
 
-MISTRAL_API = "https://api.mistral.ai/v1/chat/completions"
+class Compat:
+    """A free backup with an OpenAI-style API (OVHcloud, Z.ai, Mistral). Tries its models in order: a model the
+    service does not offer, or one that is busy or rate-limited, hands over to the next. Anything else unexpected
+    turns this backup off for the run, and the next backup takes over."""
 
-
-class Mistral:
-    """Third backup, from another company (Mistral, France), used when Gemini and Gemma are out and before Groq.
-    Free plan: about 1 request per second and a very large monthly token allowance. Tries the best model first;
-    a model the free plan does not offer is skipped. Anything unexpected turns it off for the run."""
-
-    def __init__(self):
-        self.key = os.environ.get("MISTRAL_API_KEY", "").strip()
-        self.models = [m for m in dict.fromkeys([config.MISTRAL_MODEL] + list(config.MISTRAL_BACKUP_MODELS)) if m]
+    def __init__(self, label, tag, url, key_env, models, max_calls, gap, role, needs_key=True, reasoning=False):
+        self.label, self.url = label, url
+        self.key = os.environ.get(key_env, "").strip() if key_env else ""
+        self.needs_key = needs_key
+        self.models = [m for m in models if m]
+        self.max_calls, self.gap = max_calls, gap
+        self.role = role
         self.calls = self.ok_calls = self.errors = 0
-        self.max_calls = config.MISTRAL_CALLS_PER_RUN
         self.tokens_in = self.tokens_out = 0
         self.exhausted = False
         self.last_error = False
         self.used_model = None
-        self.last_sent = 0.0
+        self.times = []
+        self.last_sent = {}             # model -> time of its last request (spacing for per-model limits)
+        self.json_mode = True           # ask for a JSON answer; dropped if the service does not take it
+        self.reasoning = reasoning      # gpt-oss: "reasoning_effort": low keeps answers fast
 
     @property
     def model(self):
         return self.models[0] if self.models else ""
 
     @property
+    def ready(self):
+        return bool(self.models) and (bool(self.key) or not self.needs_key)
+
+    def ready_line(self, ai_day):
+        return f"Backup {self.label} ready ({self.model})"
+
+    @property
     def available(self):
-        return bool(self.key) and bool(self.models) and not self.exhausted and self.ok_calls < self.max_calls \
-            and self.errors < 4
+        return self.ready and not self.exhausted and self.ok_calls < self.max_calls and self.errors < 5
 
     def _post(self, body):
-        req = urllib.request.Request(MISTRAL_API, data=json.dumps(body).encode("utf-8"), method="POST",
-                                     headers={"Content-Type": "application/json",
-                                              "Authorization": f"Bearer {self.key}",
-                                              "Accept": "application/json",
-                                              "User-Agent": "Sarkotha-NewsBrief/1.0"})
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "Sarkotha-NewsBrief/1.0"}
+        if self.key:
+            headers["Authorization"] = f"Bearer {self.key}"
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=150) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
@@ -339,11 +396,18 @@ class Mistral:
             except ValueError:
                 return e.code, {}
         except (URLError, TimeoutError, OSError, ValueError) as e:
-            print(f"  ! Mistral network error: {e}")
+            print(f"  ! {self.label} network error: {e}")
             return 0, {}
 
+    def _next_model(self, why):
+        dropped = self.models.pop(0)
+        if self.models:
+            print(f"  ! {self.label}: {dropped} {why}; trying {self.models[0]}")
+            return True
+        return self._stop(f"{dropped} {why}") or False
+
     def _stop(self, why):
-        print(f"  ! Mistral {why}; Mistral is off for this run")
+        print(f"  ! {self.label} {why}; it is off for this run")
         self.exhausted = True
         return None
 
@@ -353,49 +417,53 @@ class Mistral:
         attempts = 0
         self.last_error = False
         while self.available:
-            body = {"model": self.model,
+            model = self.model
+            body = {"model": model,
                     "messages": [{"role": "system", "content": system2}, {"role": "user", "content": prompt}],
                     "temperature": temperature,
-                    "response_format": {"type": "json_object"},
                     "max_tokens": 8000}
-            gap = time.time() - self.last_sent
-            if gap < 1.2:
-                time.sleep(1.2 - gap)  # free plan: about one request per second
-            self.last_sent = time.time()
+            if self.json_mode:
+                body["response_format"] = {"type": "json_object"}
+            if self.reasoning:
+                body["reasoning_effort"] = "low"
+            wait = self.gap - (time.time() - self.last_sent.get(model, 0))
+            if wait > 0:
+                time.sleep(wait)  # stay under the service's requests-per-minute limit for this model
+            self.last_sent[model] = time.time()
             self.calls += 1
+            started = time.time()
             status, data = self._post(body)
             if status == 200:
                 usage = data.get("usage") or {}
-                self.tokens_in += usage.get("prompt_tokens", 0)
-                self.tokens_out += usage.get("completion_tokens", 0)
+                self.tokens_in += usage.get("prompt_tokens", 0) or 0
+                self.tokens_out += usage.get("completion_tokens", 0) or 0
                 try:
                     text = data["choices"][0]["message"]["content"]
-                    if isinstance(text, list):  # some models answer in parts
+                    if isinstance(text, list):
                         text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
-                    obj = json.loads(text)
-                except (KeyError, IndexError, TypeError, ValueError):
+                except (KeyError, IndexError, TypeError):
+                    text = None
+                result = _items(_loads_json(text))
+                if result is None:
                     self.errors += 1
                     self.last_error = True
-                    print("  ! could not read Mistral JSON")
-                    return None
-                result = obj.get("items") if isinstance(obj, dict) else obj
-                if not isinstance(result, list):
-                    self.errors += 1
-                    self.last_error = True
-                    print("  ! Mistral answer was not a list")
+                    print(f"  ! could not read {self.label} JSON")
                     return None
                 self.ok_calls += 1
-                self.used_model = "mistral:" + self.model
+                self.times.append(time.time() - started)
+                self.used_model = model
                 return result
             msg = json.dumps(data)[:300]
             low = msg.lower()
-            if status in (400, 404) and "model" in low and len(self.models) > 1:
-                print(f"  ! Mistral model {self.model} not available on this plan; trying {self.models[1]}")
-                self.models.pop(0)
+            if status == 400 and self.json_mode and ("response_format" in low or "json" in low):
+                self.json_mode = False  # the service does not take a JSON setting: the instructions ask for JSON
                 continue
-            if status == 403 and len(self.models) > 1:
-                print(f"  ! Mistral refused {self.model} (403) {msg[:150]}; trying {self.models[1]}")
-                self.models.pop(0)  # the free plan may not include this model
+            if status == 400 and self.reasoning and "reasoning" in low:
+                self.reasoning = False
+                continue
+            if status in (400, 404) and "model" in low:
+                if not self._next_model("is not offered"):
+                    return None
                 continue
             if status in (401, 403):
                 return self._stop(f"refused the request ({status}) {msg[:150]}")
@@ -403,20 +471,45 @@ class Mistral:
             self.last_error = True
             attempts += 1
             if status == 429:
-                if "month" in low or "quota" in low:
-                    return self._stop("free allowance is used up")
-                if attempts >= 3:
+                if len(self.models) > 1:  # limits are per model: the next model has its own
+                    if not self._next_model("is busy (too many requests)"):
+                        return None
+                    continue
+                if attempts >= 2:
                     return self._stop("says too many requests")
-                time.sleep(10 * attempts)
+                time.sleep(max(self.gap, 20))
                 continue
             if status in (0, 500, 502, 503, 504):
-                if attempts >= 2:
+                if attempts >= 2 or len(self.models) > 1:  # busy: the next model is often free
+                    if len(self.models) > 1:
+                        if not self._next_model(f"error {status} (busy or down)"):
+                            return None
+                        attempts = 0
+                        continue
                     return self._stop(f"error {status} twice (busy or down)")
-                print(f"  ! Mistral error {status}; retrying in 10s")
+                print(f"  ! {self.label} error {status}; retrying in 10s")
                 time.sleep(10)
                 continue
             return self._stop(f"error {status}: {msg[:150]}")
         return None
+
+
+def make_helpers():
+    """The free backups, in the order they are tried after the Gemini models (before Groq)."""
+    small = _role  # shorthand
+    helpers = [Gemma(m) for m in config.GEMMA_MODELS]
+    helpers.append(Compat(
+        "OVHcloud", "ovh", config.OVH_URL, None, config.OVH_MODELS, config.OVH_CALLS_PER_RUN, gap=31,
+        role=small("backup OVHcloud", "ovh", 30, 3, 3, 1200, 2, False), needs_key=False, reasoning=True))
+    helpers.append(Compat(
+        "Z.ai", "zai", config.ZAI_URL, "ZAI_API_KEY", config.ZAI_MODELS, config.ZAI_CALLS_PER_RUN, gap=2,
+        role=small("backup Z.ai", "zai", 40, 4, 4, 1500, None, True)))
+    helpers.append(Compat(
+        "Mistral", "mistral", "https://api.mistral.ai/v1/chat/completions", "MISTRAL_API_KEY",
+        [config.MISTRAL_MODEL] + list(config.MISTRAL_BACKUP_MODELS), config.MISTRAL_CALLS_PER_RUN, gap=1.2,
+        role=small("backup Mistral", "mistral", config.MISTRAL_EDITOR_BATCH, config.MISTRAL_EDITOR_CALLS,
+                   config.MISTRAL_SUMMARY_BATCH, config.MISTRAL_EXCERPT_CHARS, None, True)))
+    return [h for h in helpers if h.ready]
 
 
 class Groq:
@@ -425,11 +518,11 @@ class Groq:
 
     def __init__(self):
         self.key = os.environ.get("GROQ_API_KEY", "").strip()
-        self.model = config.GROQ_MODEL
+        self.models = [m for m in dict.fromkeys([config.GROQ_MODEL] + list(config.GROQ_BACKUP_MODELS)) if m]
+        self.day_by = {}             # model -> tokens used today (from the saved state); each has its own limit
         self.calls = self.ok_calls = self.errors = 0
         self.max_calls = config.GROQ_MAX_CALLS_PER_RUN
         self.tokens_in = self.tokens_out = 0
-        self.day_tokens = 0          # set from the saved state; tokens used today
         self.run_tokens = 0          # tokens used in this run
         self.exhausted = False
         self.last_error = False
@@ -438,10 +531,27 @@ class Groq:
         self.reasoning_param = True  # "reasoning_effort": low keeps answers fast and token-cheap
 
     @property
+    def model(self):
+        return self.models[0] if self.models else ""
+
+    @property
+    def day_tokens(self):
+        return self.day_by.get(self.model, 0)
+
+    def _room(self):
+        """Move on to the next Groq model when this one has used its free daily allowance."""
+        while self.models and self.day_by.get(self.models[0], 0) >= config.GROQ_DAILY_TOKENS:
+            self.models.pop(0)
+
+    @property
     def available(self):
-        return (bool(self.key) and not self.exhausted and self.ok_calls < self.max_calls
-                and self.errors < 4 and self.day_tokens < config.GROQ_DAILY_TOKENS
-                and self.run_tokens < config.GROQ_RUN_TOKENS)
+        self._room()
+        return (bool(self.key) and bool(self.models) and not self.exhausted and self.ok_calls < self.max_calls
+                and self.errors < 4 and self.run_tokens < config.GROQ_RUN_TOKENS)
+
+    def ready_line(self):
+        used = ", ".join(f"{m.split('/')[-1]} {self.day_by.get(m, 0) // 1000}K" for m in self.models)
+        return f"Emergency backup (Groq) ready: {used} of {config.GROQ_DAILY_TOKENS // 1000}K tokens each used today"
 
     def _post(self, body):
         req = urllib.request.Request(GROQ_API, data=json.dumps(body).encode("utf-8"), method="POST",
@@ -474,7 +584,7 @@ class Groq:
         system2 = (system + "\n\nReply with JSON only: an object {\"items\": [...]} with one item per input, "
                    "each item having these fields: " + _schema_fields(schema))
         body = {
-            "model": self.model,
+            "model": "",
             "messages": [{"role": "system", "content": system2}, {"role": "user", "content": prompt}],
             "temperature": temperature,
             "response_format": {"type": "json_object"},
@@ -486,13 +596,14 @@ class Groq:
         attempts = 0
         self.last_error = False
         while self.available:
+            body["model"] = self.model
             self._pace(estimate)
             self.calls += 1
             status, data = self._post(body)
             if status == 200:
                 used = (data.get("usage") or {}).get("total_tokens", estimate)
                 self.recent.append((time.time(), used))
-                self.day_tokens += used
+                self.day_by[self.model] = self.day_by.get(self.model, 0) + used
                 self.run_tokens += used
                 self.tokens_in += (data.get("usage") or {}).get("prompt_tokens", 0)
                 self.tokens_out += (data.get("usage") or {}).get("completion_tokens", 0)
@@ -500,13 +611,17 @@ class Groq:
                 self.used_model = "groq:" + self.model
                 try:
                     text = data["choices"][0]["message"]["content"]
-                    obj = json.loads(text)
-                except (KeyError, IndexError, TypeError, ValueError):
+                except (KeyError, IndexError, TypeError):
+                    text = None
+                result = _items(_loads_json(text))
+                if result is None:
                     print("  ! could not read Groq JSON")
-                    return None
-                return obj.get("items") if isinstance(obj, dict) else obj
+                return result
             msg = json.dumps(data)[:300]
             self.recent.append((time.time(), estimate))
+            if status in (400, 404) and "model" in msg.lower() and "reasoning" not in msg.lower() and len(self.models) > 1:
+                print(f"  ! Groq does not offer {self.models.pop(0)}; trying {self.models[0]}")
+                continue
             if status == 400 and "reasoning" in msg.lower() and self.reasoning_param:
                 self.reasoning_param = False  # model does not take this setting: send without it
                 body.pop("reasoning_effort", None)
@@ -517,7 +632,13 @@ class Groq:
             low = msg.lower()
             if status == 429:
                 if "per day" in low or "tpd" in low or "rpd" in low:
-                    print("  ! Groq's free daily limit is used; backup waits until tomorrow")
+                    self.day_by[self.model] = config.GROQ_DAILY_TOKENS  # this model is done for today
+                    self._room()
+                    if self.models:
+                        print(f"  ! Groq: daily limit reached; switching to {self.models[0]}")
+                        attempts = 0
+                        continue
+                    print("  ! Groq's free daily limits are used; backup waits until tomorrow")
                     self.exhausted = True
                     return None
                 if attempts >= 3:

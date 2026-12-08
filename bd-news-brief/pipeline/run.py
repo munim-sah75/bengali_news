@@ -319,11 +319,11 @@ def gemini_out(ai):
 
 
 def pick_ai(ai, backup):
-    """Gemini first; then Gemma (same Google key) and last Groq, only when the one before is out for this run.
-    None = stop AI work."""
+    """Gemini first; then the free backups in order (Gemma, OVHcloud, Z.ai, ...) and last Groq, each only when
+    the one before is out for this run. None = stop AI work."""
     if not gemini_out(ai):
         return ai if ai.available else None
-    for helper in (getattr(ai, "gemma", None), getattr(ai, "mistral", None), backup):
+    for helper in list(getattr(ai, "helpers", [])) + [backup]:
         if helper is not None and helper.available:
             return helper
     return None
@@ -331,14 +331,8 @@ def pick_ai(ai, backup):
 
 def role(ai, backup, client):
     """How each AI is used: its name in the log, its tag on briefs, and how much work it gets per request."""
-    if client is getattr(ai, "gemma", None):
-        return dict(name="backup Gemma", tag="gemma", ed_batch=config.GEMMA_EDITOR_BATCH,
-                    ed_calls=config.GEMMA_EDITOR_CALLS, batch=config.GEMMA_SUMMARY_BATCH,
-                    chars=config.GEMMA_EXCERPT_CHARS, outlets=2, all_existing=False)
-    if client is getattr(ai, "mistral", None):
-        return dict(name="backup Mistral", tag="mistral", ed_batch=config.MISTRAL_EDITOR_BATCH,
-                    ed_calls=config.MISTRAL_EDITOR_CALLS, batch=config.MISTRAL_SUMMARY_BATCH,
-                    chars=config.MISTRAL_EXCERPT_CHARS, outlets=None, all_existing=True)
+    if getattr(client, "role", None):
+        return client.role  # the free backups describe themselves (llm.py)
     if client is backup and backup is not None:
         return dict(name="emergency backup (Groq)", tag="backup", ed_batch=config.GROQ_EDITOR_BATCH,
                     ed_calls=config.GROQ_EDITOR_CALLS, batch=config.GROQ_SUMMARY_BATCH,
@@ -347,7 +341,7 @@ def role(ai, backup, client):
                 batch=config.SUMMARY_BATCH, chars=config.EXCERPT_CHARS, outlets=None, all_existing=True)
 
 
-BACKUP_TAGS = ("backup", "gemma", "mistral")  # briefs from these are rewritten by Gemini later if important
+BACKUP_TAGS = ("backup", "gemma", "mistral", "ovh", "zai")  # briefs from these are rewritten by Gemini later if important
 
 
 def handed_over(ai, backup, client):
@@ -851,29 +845,25 @@ def main():
     backup = None if args.mock else llm.Groq()
     if backup is not None and not backup.key:
         backup = None  # no GROQ_API_KEY secret: no emergency backup
-    gemma = None if args.mock or not config.GEMMA_MODEL else llm.Gemma()
-    if gemma is not None and gemma.key:
-        ai.gemma = gemma
-    mistral = None if args.mock else llm.Mistral()
-    if mistral is not None and mistral.key:
-        ai.mistral = mistral
+    if not args.mock:
+        ai.helpers = llm.make_helpers()  # free backups tried in order when Gemini is out
     budget, ai_day = ai_budget(state, now)
     if not args.mock:
         ai.max_calls = budget
         ai.day_counts = ai_day["models"]  # shared: counts are saved with the state
-        if getattr(ai, "gemma", None) is not None:
-            ai.gemma.day_counts = ai_day["models"]
+        for h in getattr(ai, "helpers", []):
+            if hasattr(h, "day_counts"):
+                h.day_counts = ai_day["models"]  # Gemma models count against their own daily allowance
         today = ", ".join(f"{m.replace('gemini-', '')} {ai_day['models'].get(m, 0)}/{config.model_daily_limit(m)}"
                           for m in config.GEMINI_MODELS if config.model_daily_limit(m) > 0)
         print(f"AI budget this run: {budget} answers (used today: {today})")
-        if getattr(ai, "gemma", None) is not None:
-            print(f"Backup Gemma ready: {ai_day['models'].get(ai.gemma.model, 0)}/"
-                  f"{config.model_daily_limit(ai.gemma.model)} used today")
-        if getattr(ai, "mistral", None) is not None:
-            print(f"Backup Mistral ready ({ai.mistral.models[0]})")
+        for h in getattr(ai, "helpers", []):
+            print(h.ready_line(ai_day))
         if backup is not None:
-            backup.day_tokens = ai_day.get("groq_tokens", 0)
-            print(f"Emergency backup (Groq) ready: {backup.day_tokens // 1000}K of {config.GROQ_DAILY_TOKENS // 1000}K tokens used today")
+            backup.day_by = dict(ai_day.get("groq_by_model") or {})
+            if not backup.day_by and ai_day.get("groq_tokens"):
+                backup.day_by[config.GROQ_MODEL] = ai_day["groq_tokens"]  # saved by an older version
+            print(backup.ready_line())
         down_at = parse_iso(state.get("gemini_down_at"))
         if down_at and now - down_at < timedelta(minutes=90):
             ai.quick = True
@@ -906,7 +896,7 @@ def main():
     elif getattr(ai, "all_down", False):
         state["gemini_down_at"] = iso(now)
     if backup is not None:
-        ai_day["groq_tokens"] = backup.day_tokens
+        ai_day["groq_by_model"] = backup.day_by
     out = build_output(state, sources_by_id, now)
 
     os.makedirs(args.out, exist_ok=True)
@@ -941,9 +931,8 @@ def main():
         answers += backup.ok_calls
         t_in, t_out = t_in + backup.tokens_in, t_out + backup.tokens_out
     fails = getattr(ai, "errors", 0) + (backup.errors if backup is not None else 0)
-    for label, helper in (("Gemma", getattr(ai, "gemma", None)), ("Mistral", getattr(ai, "mistral", None))):
-        if helper is None:
-            continue
+    for helper in getattr(ai, "helpers", []):
+        label = helper.label
         fails += helper.errors
         if helper.ok_calls:
             by = f"{by}, {label}: {helper.ok_calls}"
@@ -951,7 +940,7 @@ def main():
             t_in, t_out = t_in + helper.tokens_in, t_out + helper.tokens_out
     print(f"Done in {took()[1:-1]}: {out['count']} stories in feed | AI answers {answers} ({by}), failed tries {fails} | "
           f"tokens in/out {t_in}/{t_out}")
-    for name, client in (("Gemini", ai), ("Gemma", getattr(ai, "gemma", None))):
+    for name, client in [("Gemini", ai)] + [(h.label, h) for h in getattr(ai, "helpers", [])]:
         note = llm.timing_note(name, getattr(client, "times", []) if client is not None else [])
         if note:
             print("  " + note)

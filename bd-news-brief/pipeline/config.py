@@ -53,6 +53,7 @@ MODEL_DAILY_LIMITS = {
     "gemini-3.8-flash": _int("LIMIT_38_FLASH", 18),             # Google: 20/day
     "gemini-2.5-flash-lite": 0,                                 # shut down by Google; never used
     "gemma-4-31b-it": _int("LIMIT_GEMMA", 1400),                # Google: about 1,500/day (see AI Studio)
+    "gemma-4-26b-a4b-it": _int("LIMIT_GEMMA26", 1400),          # its own separate 1,500/day
 }
 
 
@@ -60,6 +61,7 @@ MODEL_DAILY_LIMITS = {
 # Free plan for openai/gpt-oss-120b: 1,000 requests/day, 200K tokens/day, 8K tokens/minute.
 # Second backup, before Groq: Gemma 4 (Google's open model) on the same free Gemini key.
 GEMMA_MODEL = os.environ.get("GEMMA_MODEL", "gemma-4-31b-it").strip()  # empty = do not use Gemma
+GEMMA_MODELS = [m for m in dict.fromkeys([GEMMA_MODEL, "gemma-4-26b-a4b-it"]) if m]  # each has its own allowance
 GEMMA_CALLS_PER_RUN = _int("GEMMA_CALLS_PER_RUN", 25)    # 1,400/day over 48 runs leaves room
 GEMMA_TOKENS_PER_MINUTE = _int("GEMMA_TOKENS_PER_MINUTE", 14000)  # reported free limit about 16K
 GEMMA_EDITOR_CALLS = 4         # of those, at most this many for the editor
@@ -75,6 +77,7 @@ MISTRAL_EDITOR_BATCH = 60      # headlines per editor call (large allowance: sam
 MISTRAL_SUMMARY_BATCH = 5      # stories per brief call (same as Gemini)
 MISTRAL_EXCERPT_CHARS = 1500   # source text per outlet (same as Gemini)
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
+GROQ_BACKUP_MODELS = ["qwen/qwen3.8-27b"]  # Groq limits are per model: a second model doubles the free allowance
 GROQ_DAILY_TOKENS = _int("GROQ_DAILY_TOKENS", 180000)   # safety margin under 200K
 GROQ_TOKENS_PER_MINUTE = _int("GROQ_TOKENS_PER_MINUTE", 7000)  # safety margin under 8K
 GROQ_MAX_CALLS_PER_RUN = _int("GROQ_MAX_CALLS_PER_RUN", 12)
@@ -83,6 +86,15 @@ GROQ_EDITOR_CALLS = 1          # of those, for the editor: it judges the 30 newe
 GROQ_EDITOR_BATCH = 30         # headlines per editor call (small: per-minute token limit)
 GROQ_SUMMARY_BATCH = 3         # stories per brief call (the long instructions are sent once for all three)
 GROQ_EXCERPT_CHARS = 900       # source text per outlet
+# Free backups from other companies (OpenAI-style APIs), tried after Gemma and before Groq.
+# OVHcloud AI Endpoints (France): no account needed; 2 requests a minute per model for anonymous use.
+OVH_URL = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"
+OVH_MODELS = ["gpt-oss-120b", "Qwen3.8-27B", "Qwen3-32B", "Meta-Llama-3_3-70B-Instruct"]  # a model it does not have is skipped
+OVH_CALLS_PER_RUN = _int("OVH_CALLS_PER_RUN", 12)
+# Z.ai (China): free GLM Flash models, one request at a time; key in the ZAI_API_KEY secret.
+ZAI_URL = "https://api.z.ai/api/paas/v4/chat/completions"
+ZAI_MODELS = ["glm-4.7-flash", "glm-4.5-flash"]
+ZAI_CALLS_PER_RUN = _int("ZAI_CALLS_PER_RUN", 20)
 GROQ_REWRITE_IMPORTANCE = 6    # briefs from the backup with at least this importance are rewritten by Gemini later
 
 
