@@ -11,6 +11,9 @@ import java.net.URL
 /** Where the backend publishes the news. */
 const val FEED_URL = "https://munim-sah75.github.io/bengali_news/news.json"
 
+/** Newest app version and its "what's new", published on the website with the news (no hourly limit). */
+const val APP_INFO_URL = "https://munim-sah75.github.io/bengali_news/app.json"
+
 /** Where new versions of the app are published (GitHub Releases of the same repo). */
 const val RELEASES_API = "https://api.github.com/repos/munim-sah75/bengali_news/releases/latest"
 const val APK_URL = "https://github.com/munim-sah75/bengali_news/releases/latest/download/sarkotha.apk"
@@ -87,14 +90,40 @@ class NewsRepository(context: Context) {
 
     /** The newest published app version ("0.0.4") and its "what's new" text, or null if it cannot be checked. */
     suspend fun latestRelease(): Pair<String, String>? = withContext(Dispatchers.IO) {
+        fromWebsite() ?: fromGitHub()
+    }
+
+    /** app.json on the news website: {"version": "0.0.4", "notes": "..."}. */
+    private fun fromWebsite(): Pair<String, String>? = try {
+        val conn = URL(APP_INFO_URL).openConnection() as HttpURLConnection
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 10_000
+        conn.useCaches = false
         try {
+            if (conn.responseCode != 200) {
+                null
+            } else {
+                val info = org.json.JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                val version = info.optString("version", "").removePrefix("v")
+                if (version.isBlank()) null else version to info.optString("notes", "").trim()
+            }
+        } finally {
+            conn.disconnect()
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** GitHub's own release list (allows only 60 checks an hour per internet connection). */
+    private fun fromGitHub(): Pair<String, String>? {
+        return try {
             val conn = URL(RELEASES_API).openConnection() as HttpURLConnection
             conn.connectTimeout = 10_000
             conn.readTimeout = 10_000
             conn.setRequestProperty("Accept", "application/vnd.github+json")
             conn.setRequestProperty("User-Agent", "Sarkotha-App")
             try {
-                if (conn.responseCode != 200) return@withContext null
+                if (conn.responseCode != 200) return null
                 val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val release = org.json.JSONObject(text)
                 val tag = release.optString("tag_name", "")
