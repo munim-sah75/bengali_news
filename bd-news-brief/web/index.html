@@ -123,7 +123,7 @@ function render() {
 
 // Add ?ai to the page address to see which AI wrote each brief (for checking quality; visitors don't see it).
 const SHOW_AI = new URLSearchParams(location.search).has("ai");
-const AI_NAMES = {gemini: "Gemini", gemma: "Gemma", mistral: "Mistral", ovh: "OVHcloud", zai: "Z.ai GLM", backup: "Groq"};
+const AI_NAMES = {gemini: "Gemini", gemma: "Gemma", mistral: "Mistral", ovh: "OVHcloud", zai: "Z.ai GLM", openrouter: "OpenRouter", backup: "Groq"};
 
 function tabs() {
   const nav = document.getElementById("tabs");
