@@ -34,6 +34,7 @@ class Gemini:
         self.times = []          # seconds each successful answer took (for the log)
         self.answered_by = {}    # model -> answers this run (for the log)
         self.quick = False       # True when Gemini was down in a recent run: fewer retries, less waiting
+        self.timeout = config.GEMINI_TIMEOUT_S  # Gemma (same server) keeps the longer GEMMA_TIMEOUT_S
         self.all_down = False    # True when every model failed in this run
 
     def usable(self, model):
@@ -54,7 +55,7 @@ class Gemini:
             headers={"Content-Type": "application/json", "x-goog-api-key": self.key,
                      "User-Agent": "Sarkotha-NewsBrief/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=getattr(self, "timeout", config.GEMMA_TIMEOUT_S)) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
         except HTTPError as e:
             try:

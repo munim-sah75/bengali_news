@@ -101,6 +101,10 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS = ["openrouter/free"]
 OPENROUTER_CALLS_PER_RUN = _int("OPENROUTER_CALLS_PER_RUN", 6)  # 50 a day: enough for several outage runs
 GROQ_REWRITE_IMPORTANCE = 6    # briefs from the backup with at least this importance are rewritten by Gemini later
+# How long to wait for one answer, in seconds. Gemini normally answers in 3-15 s; Gemma once took 53 s.
+# (Changed 10 Dec 2026: Gemini 120 -> 90. Set GEMINI_TIMEOUT_S back to 120 to undo.)
+GEMINI_TIMEOUT_S = _int("GEMINI_TIMEOUT_S", 90)
+GEMMA_TIMEOUT_S = _int("GEMMA_TIMEOUT_S", 120)
 # A run stops starting new AI requests after this many minutes (stories wait for the next run), so an outage
 # cannot make one run take a quarter of an hour.
 AI_TIME_LIMIT_MIN = _int("AI_TIME_LIMIT_MIN", 10)
