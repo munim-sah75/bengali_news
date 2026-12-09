@@ -92,11 +92,30 @@ jobs:
         continue-on-error: true
         uses: actions/deploy-pages@v4
 
-      # GitHub sometimes fails to publish for a moment; wait a minute and try once more
+      # GitHub sometimes cannot find the just-uploaded site for a moment ("Found 0 artifacts"): try again after 15 s,
+      # then after 30 s more, then after 15 s more (60 s in all). (Changed 10 Dec 2026 from one retry after 60 s.)
       - name: Wait before retrying publish
         if: ${{ !inputs.discover_only && steps.deploy.outcome == 'failure' }}
-        run: sleep 60
+        run: sleep 15
 
       - id: deploy2
         if: ${{ !inputs.discover_only && steps.deploy.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      - name: Wait before the third publish try
+        if: ${{ !inputs.discover_only && steps.deploy.outcome == 'failure' && steps.deploy2.outcome == 'failure' }}
+        run: sleep 30
+
+      - id: deploy3
+        if: ${{ !inputs.discover_only && steps.deploy.outcome == 'failure' && steps.deploy2.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      - name: Wait before the final publish try
+        if: ${{ !inputs.discover_only && steps.deploy.outcome == 'failure' && steps.deploy2.outcome == 'failure' && steps.deploy3.outcome == 'failure' }}
+        run: sleep 15
+
+      - id: deploy4
+        if: ${{ !inputs.discover_only && steps.deploy.outcome == 'failure' && steps.deploy2.outcome == 'failure' && steps.deploy3.outcome == 'failure' }}
         uses: actions/deploy-pages@v4
