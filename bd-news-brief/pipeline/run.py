@@ -15,6 +15,7 @@ import json
 import math
 import urllib.parse
 import os
+import re
 import shutil
 import sys
 from collections import Counter
@@ -24,7 +25,27 @@ from datetime import datetime, timedelta, timezone
 from . import config, extract, feeds, llm, net, textsim
 
 STATE_VERSION = 1
-BRIEF_VERSION = 2  # bump to rewrite existing briefs in the new style
+BRIEF_VERSION = 3  # bump to rewrite existing briefs in the new style (see brief_outdated for what 3 rewrites)
+# relative day words: right only on the day they were written, so briefs name the day and date instead
+RELATIVE_DAY_RE = re.compile(r"(?<![\u0980-\u09FF])(আজ|আজকে|আজকের|গতকাল|গতকালের|আগামীকাল|আগামীকালের|পরশু)(?![\u0980-\u09FF])")
+BD_TZ = timezone(timedelta(hours=6))
+
+
+def bd_time(d):
+    """A time as Bangladesh readers see it, e.g. 'Wednesday 9 December 2026, 14:10'."""
+    d = d.astimezone(BD_TZ)
+    return f"{d.strftime('%A')} {d.day} {d.strftime('%B %Y')}, {d.strftime('%H:%M')}"
+
+
+def brief_outdated(brief):
+    """Briefs to write again: an older style, except version-2 briefs, which are rewritten only when they
+    use relative day words (আজ, গতকাল, আগামীকাল) that may point to the wrong day."""
+    v = brief.get("v")
+    if v == BRIEF_VERSION:
+        return False
+    if v == 2:
+        return bool(RELATIVE_DAY_RE.search(brief.get("headline", "") + " " + brief.get("summary", "")))
+    return True
 CAT_NAMES = dict(config.CATEGORIES)
 BN_RANGE = ("ঀ", "৿")
 
@@ -483,6 +504,10 @@ Each STORY has excerpts from one to three news portals reporting the same event.
   different figures, mention that or attribute the figure to its source. Neutral tone: no opinion, no clickbait,
   no emojis, no exclamation marks. Do not copy sentences from the excerpts. End sentences with "।".
   If the excerpts are thin, write fewer sentences rather than guessing.
+- Dates: today is {today} (Bangladesh time). Each outlet shows when it was published; words like আজ, গতকাল,
+  আগামীকাল or "this morning" in an excerpt count from that outlet's publish date, not from today. Readers see the
+  brief for a day or more, so never write আজ, গতকাল, আগামীকাল, পরশু or similar in the headline or summary: name the
+  weekday and date instead, e.g. "বৃহস্পতিবার (১০ ডিসেম্বর)". If an excerpt's weekday and date disagree, trust the date.
 - category: one of {cats}
 - skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery).
 Write everything in Bangla script (names of foreign people and places may stay as commonly written in Bangla news)."""
@@ -539,7 +564,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         if imp is not None and imp < 7 and age_h(c) > config.FRESH_HOURS and not c.get("brief"):
             return False  # old news: only the big stories are still worth a new brief
         # rewrite: briefs in an old style, and important briefs the emergency backup wrote while Gemini was out
-        old = c.get("brief") and (c["brief"].get("v") != BRIEF_VERSION or (
+        old = c.get("brief") and (brief_outdated(c["brief"]) or (
             c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
             return False
@@ -583,7 +608,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         "id": {"type": "STRING"}, "headline": {"type": "STRING"}, "summary": {"type": "STRING"},
         "category": {"type": "STRING", "enum": config.CATEGORY_IDS}, "skip": {"type": "BOOLEAN"},
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
-    system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
+    system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
     done = 0
     by_helper = {}
@@ -617,7 +642,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             for u in picks[cid][:r_["outlets"]]:
                 ex = pages.get(u) or {}
                 body = (ex.get("text") or ex.get("description") or "").strip()[:chars]
-                parts.append(f"Outlet: {sources_by_id[arts[u]['source']]['name']}\n"
+                when = bd_time(parse_iso(arts[u]["published"])) if arts[u].get("dated", True) else "unknown"
+                parts.append(f"Outlet: {sources_by_id[arts[u]['source']]['name']}\nPublished: {when}\n"
                              f"Headline: {arts[u]['title']}\nText: {body or '(headline only)'}")
             if not any("Text: (headline only)" not in p for p in parts) and len(parts) < 2:
                 clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
