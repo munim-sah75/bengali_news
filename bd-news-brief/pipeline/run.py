@@ -145,7 +145,13 @@ def collect(sources, state, now, report):
         notes = []
         if not src.get("feeds") and stale:
             urls, notes = feeds.discover(src)
-            info = {"urls": urls, "checked_at": iso(now), "empty_runs": 0}
+            if not urls and info.get("good_urls"):
+                # the site turned us away this time (often only its homepage or robots.txt): keep trying the
+                # feeds that worked before instead of forgetting them
+                urls = list(info["good_urls"])
+                notes = notes + ["using the feeds that worked before"]
+            keepers = {k: info[k] for k in ("good_urls", "last_ok", "down_since") if k in info}
+            info = {"urls": urls, "checked_at": iso(now), "empty_runs": 0, **keepers}
         if src.get("feeds"):
             info["urls"] = list(src["feeds"])
         items = []
@@ -182,6 +188,7 @@ def collect(sources, state, now, report):
         if keep:
             # working: back to every run
             info["last_ok"] = iso(now)
+            info["good_urls"] = list(urls)
             for k in ("down_since", "next_check"):
                 info.pop(k, None)
         else:
@@ -189,6 +196,9 @@ def collect(sources, state, now, report):
             info.setdefault("down_since", iso(now))
             down_h = (now - parse_iso(info["down_since"])).total_seconds() / 3600
             wait = 6 if down_h < 24 else 24 if down_h < 72 else 72
+            last_ok = parse_iso(info.get("last_ok"))
+            if last_ok and (now - last_ok).total_seconds() < 72 * 3600:
+                wait = 2  # worked in the last 3 days: probably a short block or outage, so look again soon
             info["next_check"] = iso(now + timedelta(hours=wait))
         if notes:
             info["notes"] = notes
