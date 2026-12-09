@@ -89,7 +89,7 @@ GROQ_EXCERPT_CHARS = 900       # source text per outlet
 # Free backups from other companies (OpenAI-style APIs), tried after Gemma and before Groq.
 # OVHcloud AI Endpoints (France): no account needed; 2 requests a minute per model for anonymous use.
 OVH_URL = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"
-OVH_MODELS = ["gpt-oss-120b", "Qwen3.8-27B", "Qwen3-32B", "Meta-Llama-3_3-70B-Instruct"]  # a model it does not have is skipped
+OVH_MODELS = ["gpt-oss-120b", "Qwen3.8-27B", "Meta-Llama-3_3-70B-Instruct"]  # a model it does not have is skipped
 OVH_CALLS_PER_RUN = _int("OVH_CALLS_PER_RUN", 12)
 # Z.ai (China): free GLM Flash models, one request at a time; key in the ZAI_API_KEY secret.
 ZAI_URL = "https://api.z.ai/api/paas/v4/chat/completions"
@@ -101,6 +101,11 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS = ["openrouter/free"]
 OPENROUTER_CALLS_PER_RUN = _int("OPENROUTER_CALLS_PER_RUN", 6)  # 50 a day: enough for several outage runs
 GROQ_REWRITE_IMPORTANCE = 6    # briefs from the backup with at least this importance are rewritten by Gemini later
+# A run stops starting new AI requests after this many minutes (stories wait for the next run), so an outage
+# cannot make one run take a quarter of an hour.
+AI_TIME_LIMIT_MIN = _int("AI_TIME_LIMIT_MIN", 10)
+# A backup that failed (busy, down, timed out) is skipped for this many minutes in the next runs.
+HELPER_REST_MIN = _int("HELPER_REST_MIN", 50)
 
 
 def model_daily_limit(model):

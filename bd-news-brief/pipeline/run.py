@@ -17,6 +17,7 @@ import urllib.parse
 import os
 import re
 import shutil
+import time
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -352,6 +353,13 @@ def gemini_out(ai):
 def pick_ai(ai, backup):
     """Gemini first; then the free backups in order (Gemma, OVHcloud, Z.ai, ...) and last Groq, each only when
     the one before is out for this run. None = stop AI work."""
+    limit = getattr(ai, "deadline", None)
+    if limit and time.time() > limit:
+        if not getattr(ai, "late_said", False):
+            ai.late_said = True
+            print(f"  ! this run has spent {config.AI_TIME_LIMIT_MIN} minutes on AI work; "
+                  "the remaining stories wait for the next run")
+        return None
     if not gemini_out(ai):
         return ai if ai.available else None
     helpers = list(getattr(ai, "helpers", []))
@@ -709,6 +717,8 @@ def mark_tried(article, status):
         article["img_tried"] = True
 
 
+FEED_SIZE = 600        # stories in news.json (more than this makes each app refresh heavier on mobile data)
+IMPORTANT_KEEP = 75    # of those, the highest-scored stories are kept even when older than the newest 525
 IMAGE_CHECK = 3  # version of the photo check; photos judged by an older, stricter check are judged again
 
 
@@ -834,13 +844,18 @@ def build_output(state, sources_by_id, now):
             "image": image,
             "sources": srcs,
         })
+    # the feed holds FEED_SIZE stories: the most important ones of the last 36 hours always stay (so "important first"
+    # in the app never loses yesterday's big news), the rest are the newest
+    top = {s["id"] for s in sorted(stories, key=lambda s: s["score"], reverse=True)[:IMPORTANT_KEEP]}
     stories.sort(key=lambda s: s["published_at"], reverse=True)  # newest first; apps can re-sort by "score"
+    room = FEED_SIZE - len(top)
+    kept = [s for s in stories if s["id"] in top or (s["id"] not in top and (room := room - 1) >= 0)]
     return {
         "version": 1,
         "generated_at": iso(now),
         "categories": [{"id": k, "name": v} for k, v in config.CATEGORIES],
-        "count": len(stories[:400]),
-        "stories": stories[:400],
+        "count": len(kept),
+        "stories": kept,
     }
 
 
@@ -884,8 +899,15 @@ def main():
     backup = None if args.mock else llm.Groq()
     if backup is not None and not backup.key:
         backup = None  # no GROQ_API_KEY secret: no emergency backup
+    ai.deadline = time.time() + config.AI_TIME_LIMIT_MIN * 60
     if not args.mock:
         ai.helpers = llm.make_helpers()  # free backups tried in order when Gemini is out
+        resting = state.setdefault("helpers_failed", {})
+        for h in ai.helpers:
+            failed = parse_iso(resting.get(h.label))
+            if failed and now - failed < timedelta(minutes=config.HELPER_REST_MIN):
+                h.exhausted = True  # failed in a recent run: skipped for now so the outage costs less time
+                h.resting = True
     budget, ai_day = ai_budget(state, now)
     if not args.mock:
         ai.max_calls = budget
@@ -897,7 +919,11 @@ def main():
                           for m in config.GEMINI_MODELS if config.model_daily_limit(m) > 0)
         print(f"AI budget this run: {budget} answers (used today: {today})")
         for h in getattr(ai, "helpers", []):
-            print(h.ready_line(ai_day))
+            if getattr(h, "resting", False):
+                print(f"Backup {h.label} skipped this run (failed at {state['helpers_failed'][h.label][11:16]} UTC; "
+                      f"tried again {config.HELPER_REST_MIN} minutes after that)")
+            else:
+                print(h.ready_line(ai_day))
         if backup is not None:
             backup.day_by = dict(ai_day.get("groq_by_model") or {})
             if not backup.day_by and ai_day.get("groq_tokens"):
@@ -936,6 +962,11 @@ def main():
         state["gemini_down_at"] = iso(now)
     if backup is not None:
         ai_day["groq_by_model"] = backup.day_by
+    for h in getattr(ai, "helpers", []):
+        if h.ok_calls:
+            state.setdefault("helpers_failed", {}).pop(h.label, None)  # it works again
+        elif h.calls and h.exhausted and not getattr(h, "resting", False):
+            state.setdefault("helpers_failed", {})[h.label] = iso(now)  # tried and failed: rest for a while
     out = build_output(state, sources_by_id, now)
 
     os.makedirs(args.out, exist_ok=True)

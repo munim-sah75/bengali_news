@@ -349,7 +349,8 @@ class Compat:
     service does not offer, or one that is busy or rate-limited, hands over to the next. Anything else unexpected
     turns this backup off for the run, and the next backup takes over."""
 
-    def __init__(self, label, tag, url, key_env, models, max_calls, gap, role, needs_key=True, reasoning=False):
+    def __init__(self, label, tag, url, key_env, models, max_calls, gap, role, needs_key=True, reasoning=False,
+                 extra=None, timeout=85):
         self.label, self.url = label, url
         self.key = os.environ.get(key_env, "").strip() if key_env else ""
         self.needs_key = needs_key
@@ -366,6 +367,8 @@ class Compat:
         self.json_mode = True           # ask for a JSON answer; dropped if the service does not take it
         self.reasoning = reasoning      # gpt-oss: "reasoning_effort": low keeps answers fast
         self.after_groq = False         # True: tried only after Groq too (a small daily allowance)
+        self.extra = dict(extra or {})  # service-specific settings (dropped if the service refuses them)
+        self.timeout = timeout          # seconds; a slow answer during an outage is not worth a long wait
 
     @property
     def model(self):
@@ -389,7 +392,7 @@ class Compat:
             headers["Authorization"] = f"Bearer {self.key}"
         req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=150) as r:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
         except HTTPError as e:
             try:
@@ -427,6 +430,7 @@ class Compat:
                 body["response_format"] = {"type": "json_object"}
             if self.reasoning:
                 body["reasoning_effort"] = "low"
+            body.update(self.extra)
             wait = self.gap - (time.time() - self.last_sent.get(model, 0))
             if wait > 0:
                 time.sleep(wait)  # stay under the service's requests-per-minute limit for this model
@@ -462,6 +466,11 @@ class Compat:
             if status == 400 and self.reasoning and "reasoning" in low:
                 self.reasoning = False
                 continue
+            refused = [k for k in self.extra if k in low] if status == 400 else []
+            if refused:
+                for k in refused:
+                    self.extra.pop(k)  # the service does not take this setting: send without it
+                continue
             if status in (400, 404) and "model" in low:
                 if not self._next_model("is not offered"):
                     return None
@@ -481,13 +490,16 @@ class Compat:
                 time.sleep(max(self.gap, 20))
                 continue
             if status in (0, 500, 502, 503, 504):
+                why = "did not answer in time" if status == 0 else f"error {status} (busy or down)"
                 if attempts >= 2 or len(self.models) > 1:  # busy: the next model is often free
                     if len(self.models) > 1:
-                        if not self._next_model(f"error {status} (busy or down)"):
+                        if not self._next_model(why):
                             return None
                         attempts = 0
                         continue
                     return self._stop(f"error {status} twice (busy or down)")
+                if status == 0:
+                    return self._stop(why)  # a service that times out is overloaded: waiting again wastes minutes
                 print(f"  ! {self.label} error {status}; retrying in 10s")
                 time.sleep(10)
                 continue
@@ -504,7 +516,8 @@ def make_helpers():
         role=small("backup OVHcloud", "ovh", 30, 3, 3, 1200, 2, False), needs_key=False, reasoning=True))
     helpers.append(Compat(
         "Z.ai", "zai", config.ZAI_URL, "ZAI_API_KEY", config.ZAI_MODELS, config.ZAI_CALLS_PER_RUN, gap=2,
-        role=small("backup Z.ai", "zai", 40, 4, 4, 1500, None, True)))
+        role=small("backup Z.ai", "zai", 40, 4, 4, 1500, None, True),
+        extra={"thinking": {"type": "disabled"}}))
     helpers.append(Compat(
         "Mistral", "mistral", "https://api.mistral.ai/v1/chat/completions", "MISTRAL_API_KEY",
         [config.MISTRAL_MODEL] + list(config.MISTRAL_BACKUP_MODELS), config.MISTRAL_CALLS_PER_RUN, gap=1.2,
@@ -595,7 +608,7 @@ class Groq:
             "messages": [{"role": "system", "content": system2}, {"role": "user", "content": prompt}],
             "temperature": temperature,
             "response_format": {"type": "json_object"},
-            "max_completion_tokens": 4000,
+            "max_completion_tokens": 6000,
         }
         if self.reasoning_param:
             body["reasoning_effort"] = "low"
@@ -654,6 +667,9 @@ class Groq:
                 continue
             if status in (0, 500, 502, 503, 504) and attempts < 3:
                 time.sleep(10 * attempts)
+                continue
+            if status == 400 and "json_validate_failed" in low and attempts < 2:
+                print("  ! Groq's answer was not complete JSON; asking once more")
                 continue
             if status == 401:
                 print("  ! Groq key was refused; check the GROQ_API_KEY secret")
