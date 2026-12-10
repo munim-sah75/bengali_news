@@ -252,7 +252,7 @@ def discover(source):
     candidates += [root + path for path in COMMON_PATHS]
     candidates += [s for s in sitemaps if "news" not in s.lower()]
 
-    found, seen = [], set()
+    found, seen, recent = [], set(), 0
     for url in candidates:
         if url in seen:
             continue
@@ -260,18 +260,17 @@ def discover(source):
         items = _recent(read_feed(url))
         if items:
             found.append(url)
+            recent += len(items)
             notes.append(f"{url} ({len(items)} recent)")
             if len(found) >= 2:
                 break
-    if not found and page:
+    if recent < 5 and page:
+        # no feed, or one that lists almost nothing (an old or broken feed): read the homepage's article links too
         links = homepage_items(home + "/")
         if len(links) >= 8:
+            why = f"feeds list only {recent} recent" if found else "no feed"
             found.append(HOMEPAGE + home + "/")
-            notes.append(f"no feed; using homepage links ({len(links)})")
+            notes.append(f"{why}; using homepage links ({len(links)})")
     if not found:
-        tried = []
-        for url in candidates[:4]:
-            st = net.fetch(url)[0]
-            tried.append(f"{url.split('/', 3)[-1] or '/'} " + ("blocked by robots.txt" if st == -1 else f"HTTP {st}"))
-        notes.append("nothing found; tried: " + ", ".join(tried))
+        notes.append("nothing found")
     return found, notes
