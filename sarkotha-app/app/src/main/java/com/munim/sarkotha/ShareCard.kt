@@ -77,7 +77,8 @@ import java.util.Calendar
 private const val CARD_W = 1080
 private const val CARD_H = 1350
 private const val PHOTO_MAX = 742 // the photo takes the top 55% ...
-private const val PHOTO_MIN = 560 // ... or a little less when the headline is long
+private const val PHOTO_MIN = 560 // ... or a little less when the headline is long ...
+private const val PHOTO_FLOOR = 440 // ... and down to a third of the card when needed to show the whole summary sentence
 private const val PAD = 64f
 
 private val BN_MONTHS = listOf(
@@ -124,6 +125,22 @@ private fun layout(text: String, paint: TextPaint, width: Int, maxLines: Int, sp
         }
         .build()
 
+/**
+ * Lays out text in at most `maxLines` lines. If it is longer, it is cut after the last WHOLE word that fits,
+ * followed by "…" (never in the middle of a word like "প্রে…").
+ */
+private fun layoutWholeWords(text: String, paint: TextPaint, width: Int, maxLines: Int, spacing: Float): StaticLayout {
+    var t = text.trim()
+    while (true) {
+        val full = layout(t, paint, width, 50, spacing)
+        if (full.lineCount <= maxLines) return full
+        val shown = t.substring(0, full.getLineEnd(maxLines - 1)).trimEnd().removeSuffix("…").trimEnd()
+        val space = shown.lastIndexOf(' ')
+        if (space <= 0) return layout(t, paint, width, maxLines, spacing) // one giant word: plain cut
+        t = shown.substring(0, space).trimEnd(' ', ',', ';', ':', '-', '—') + "…"
+    }
+}
+
 private fun drawLayout(canvas: Canvas, l: StaticLayout, x: Float, y: Float) {
     canvas.save()
     canvas.translate(x, y)
@@ -133,8 +150,9 @@ private fun drawLayout(canvas: Canvas, l: StaticLayout, x: Float, y: Float) {
 
 /**
  * Draws the card. `brand` is the chosen colour; the card itself is always white with dark text.
+ * The footer names every outlet that reported the story, then whose photo it is and the date.
  * Order of work: the footer and the text are measured first, and the photo gets the space that is left
- * (55% of the card, a little less for a long headline), so the text never runs into the footer.
+ * (55% of the card, less for a long headline or summary sentence), so the text never runs into the footer.
  */
 fun renderCard(context: Context, s: Story, photo: Bitmap?, brand: Int, withSummary: Boolean): Bitmap {
     val bmp = Bitmap.createBitmap(CARD_W, CARD_H, Bitmap.Config.ARGB_8888)
@@ -152,23 +170,36 @@ fun renderCard(context: Context, s: Story, photo: Bitmap?, brand: Int, withSumma
     val logoLeft = CARD_W - PAD - logo
     val lineY = logoTop - 30f // thin line above the footer
 
-    // --- measure the text: category tag, headline (up to 3 lines), one sentence of the brief (up to 2 lines)
+    // --- measure the text: category tag, headline (up to 3 lines), the first sentence of the brief (always whole)
     val tagH = if (s.categoryName.isNotBlank()) 54f + 22f else 0f
     val summary = if (withSummary) firstSentence(s.summary) else ""
     val sumP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF4A4740.toInt(); typeface = regular; textSize = 36f }
-    val sum: StaticLayout? = if (summary.isNotBlank()) layout(summary, sumP, textW, 2, 1.1f) else null
-    val sumH = if (sum != null) 18f + sum.height else 0f
+    // the summary sentence is always shown in full: the headline letters get smaller first, then the photo
+    var sum: StaticLayout? = if (summary.isNotBlank()) layout(summary, sumP, textW, 50, 1.1f) else null
+    fun sumH() = sum?.let { 18f + it.height } ?: 0f
     val headP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1C1B19.toInt(); typeface = bold }
-    fun photoFor(head: StaticLayout) = lineY - 28f - sumH - head.height - tagH - 44f - 10f
+    fun photoFor(head: StaticLayout) = lineY - 28f - sumH() - head.height - tagH - 44f - 10f
     var size = 60f
     headP.textSize = size
     var head = layout(s.headline, headP, textW, 3, 1.05f)
-    while (photoFor(head) < PHOTO_MIN && size > 44f) { // long headline: smaller letters first
+    while (photoFor(head) < PHOTO_MIN && size > 44f) { // 1) smaller headline letters (60 down to 44)
         size -= 4f
         headP.textSize = size
         head = layout(s.headline, headP, textW, 3, 1.05f)
     }
-    val photoH = photoFor(head).coerceIn(PHOTO_MIN.toFloat(), PHOTO_MAX.toFloat()) // then a smaller photo
+    // 2) the photo shrinks (55% down to 33% of the card); 3) a very long sentence gets slightly smaller letters
+    if (photoFor(head) < PHOTO_FLOOR && summary.isNotBlank()) {
+        sumP.textSize = 32f
+        sum = layout(summary, sumP, textW, 50, 1.1f)
+    }
+    // 4) only a sentence far longer than any real brief (over ~400 letters) is cut, at a whole word
+    if (photoFor(head) < PHOTO_FLOOR && sum != null) {
+        val room = lineY - 28f - head.height - tagH - 44f - 10f - PHOTO_FLOOR - 18f
+        val perLine = sum!!.height.toFloat() / sum!!.lineCount
+        val fit = maxOf(2, (room / perLine).toInt())
+        sum = layoutWholeWords(summary, sumP, textW, fit, 1.1f)
+    }
+    val photoH = photoFor(head).coerceIn(PHOTO_FLOOR.toFloat(), PHOTO_MAX.toFloat())
 
     // --- top: the photo, filling its area (or a coloured panel with the category name)
     if (photo != null) {
@@ -180,19 +211,6 @@ fun renderCard(context: Context, s: Story, photo: Bitmap?, brand: Int, withSumma
         c.clipRect(0f, 0f, CARD_W.toFloat(), photoH)
         c.drawBitmap(photo, null, dst, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
         c.restore()
-        // the photo credit stays on the photo: the outlet's name travels with its picture
-        val credit = s.imageCredit ?: s.sources.firstOrNull()?.name?.let { "ছবি: $it" }
-        if (!credit.isNullOrBlank()) {
-            val p = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = android.graphics.Color.WHITE; textSize = 30f; typeface = regular
-            }
-            val text = TextUtils.ellipsize(credit, p, CARD_W * 0.6f, TextUtils.TruncateAt.END).toString()
-            val tw = p.measureText(text)
-            val right = CARD_W - PAD + 24f
-            val box = RectF(right - tw - 44f, photoH - 84f, right, photoH - 30f)
-            c.drawRoundRect(box, 27f, 27f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99000000.toInt() })
-            c.drawText(text, box.left + 22f, box.bottom - 17f, p)
-        }
     } else {
         val g = Paint().apply {
             shader = LinearGradient(
@@ -223,9 +241,9 @@ fun renderCard(context: Context, s: Story, photo: Bitmap?, brand: Int, withSumma
         y = box.bottom + 22f
     }
     drawLayout(c, head, PAD, y)
-    if (sum != null) {
+    sum?.let { l ->
         val sy = y + head.height + 18f
-        if (sy + sum.height <= lineY - 12f) drawLayout(c, sum, PAD, sy) // never over the footer
+        if (sy + l.height <= lineY - 12f) drawLayout(c, l, PAD, sy) // never over the footer
     }
 
     // --- footer
@@ -236,12 +254,21 @@ fun renderCard(context: Context, s: Story, photo: Bitmap?, brand: Int, withSumma
     }
     c.drawText("সারকথা", logoLeft + logo / 2f, footBottom, nameP)
     val metaP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF6B675F.toInt(); textSize = 32f; typeface = regular }
-    val meta = buildString {
-        s.sources.firstOrNull()?.name?.let { append("সূত্র: ").append(it) }
-        val d = bnDate(if (s.publishedAt > 0L) s.publishedAt else s.updatedAt)
-        if (d.isNotEmpty()) append(if (isEmpty()) d else " · $d")
+    val metaW = (logoLeft - PAD - 24f).toInt()
+    // line 1: every outlet that reported it (as many names as fit, then "ও আরও Nটি")
+    val names = s.sources.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct()
+    var sourcesLine = ""
+    for (k in minOf(names.size, 4) downTo 1) {
+        val rest = names.size - k
+        sourcesLine = "সূত্র: " + names.take(k).joinToString(", ") + (if (rest > 0) " ও আরও ${bn(rest)}টি" else "")
+        if (metaP.measureText(sourcesLine) <= metaW) break
     }
-    val metaL = layout(meta, metaP, (logoLeft - PAD - 24f).toInt(), 2)
+    // line 2: whose photo it is, and the date
+    val credit = if (photo != null) s.imageCredit?.trim()?.takeIf { it.isNotEmpty() } else null
+    val date = bnDate(if (s.publishedAt > 0L) s.publishedAt else s.updatedAt)
+    val second = listOfNotNull(credit, date.takeIf { it.isNotEmpty() }).joinToString(" · ")
+    val meta = listOf(sourcesLine, second).filter { it.isNotEmpty() }.joinToString("\n")
+    val metaL = layout(meta, metaP, metaW, 3, 1.15f)
     drawLayout(c, metaL, PAD, logoTop + (logo + nameSize + 10f - metaL.height) / 2f)
     return bmp
 }
