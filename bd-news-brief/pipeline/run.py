@@ -697,7 +697,10 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
                           "by": r_["tag"]}
             if client is not ai:
-                by_helper[r_["name"]] = by_helper.get(r_["name"], 0) + 1
+                who = r_["name"]
+                if client is backup and backup is not None and getattr(client, "used_model", None):
+                    who = f"backup Groq {client.used_model.split('/')[-1]}"  # which Groq model wrote it
+                by_helper[who] = by_helper.get(who, 0) + 1
             c["summarized_at"] = iso(now)
             c["summarized_coverage"] = coverage(state, c)
             done += 1
@@ -1004,7 +1007,7 @@ def main():
     by = ", ".join(f"{m.replace('gemini-', '')}: {n}" for m, n in getattr(ai, "answered_by", {}).items()) or "Gemini: 0"
     answers, t_in, t_out = getattr(ai, "ok_calls", ai.calls), ai.tokens_in, ai.tokens_out
     if backup is not None and backup.ok_calls:
-        by = f"{by}, Groq backup: {backup.ok_calls}"
+        by = ", ".join([by] + [f"Groq {m.split('/')[-1]}: {n}" for m, n in backup.answered_by.items()])
         answers += backup.ok_calls
         t_in, t_out = t_in + backup.tokens_in, t_out + backup.tokens_out
     fails = getattr(ai, "errors", 0) + (backup.errors if backup is not None else 0)
@@ -1017,7 +1020,7 @@ def main():
             t_in, t_out = t_in + helper.tokens_in, t_out + helper.tokens_out
     print(f"Done in {took()[1:-1]}: {out['count']} stories in feed | AI answers {answers} ({by}), failed tries {fails} | "
           f"tokens in/out {t_in}/{t_out}")
-    for name, client in [("Gemini", ai)] + [(h.label, h) for h in getattr(ai, "helpers", [])]:
+    for name, client in [("Gemini", ai)] + [(h.label, h) for h in getattr(ai, "helpers", [])] + [("Groq", backup)]:
         note = llm.timing_note(name, getattr(client, "times", []) if client is not None else [])
         if note:
             print("  " + note)

@@ -557,6 +557,9 @@ class Groq:
         self.last_error = False
         self.used_model = None
         self.recent = []             # (time, tokens) of the last minute, for pacing
+        self.times = []              # seconds each successful answer took (for the log)
+        self.answered_by = {}        # model -> answers this run (for the log)
+        self.label = "Groq"
         self.reasoning_param = True  # "reasoning_effort": low keeps answers fast and token-cheap
 
     @property
@@ -628,8 +631,11 @@ class Groq:
             body["model"] = self.model
             self._pace(estimate)
             self.calls += 1
+            started = time.time()
             status, data = self._post(body)
             if status == 200:
+                self.times.append(time.time() - started)
+                self.answered_by[self.model] = self.answered_by.get(self.model, 0) + 1
                 used = (data.get("usage") or {}).get("total_tokens", estimate)
                 self.recent.append((time.time(), used))
                 self.day_by[self.model] = self.day_by.get(self.model, 0) + used
