@@ -229,7 +229,7 @@ def homepage_items(home):
             continue
         seen.add(url)
         items.append(dict(url=url, title=title, published=None, image="", image_caption="", keywords="",
-                          description=""))
+                          description="", from_home=True))
     return items[:150]
 
 

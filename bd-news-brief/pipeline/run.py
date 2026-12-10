@@ -200,14 +200,17 @@ def collect(sources, state, now, report):
             keep.append(it)
         keep.sort(key=lambda i: i["published"], reverse=True)
         keep = keep[:config.MAX_ITEMS_PER_SOURCE]
+        # the site works if it gave anything; a homepage with only already-seen or old links still counts as working
+        answered = bool(keep) or any(it.get("from_home") for it in items)
+        keep = check_dates(keep, state, now, cutoff)
         # fill missing titles from the page (some sitemaps have no headline)
         missing = [i for i in keep if not i["title"] and i["url"] not in state["articles"]][:25]
         for it in missing:
             ex = extract.extract(net.get(it["url"]))
             it["title"], it["image"] = ex["title"], it["image"] or ex["image"]
         keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
-        info["empty_runs"] = 0 if keep else info.get("empty_runs", 0) + 1
-        if keep:
+        info["empty_runs"] = 0 if answered else info.get("empty_runs", 0) + 1
+        if answered:
             # working: back to every run
             info["last_ok"] = iso(now)
             info["good_urls"] = list(urls)
@@ -253,6 +256,7 @@ def collect(sources, state, now, report):
                         "source": src["id"], "title": it["title"], "published": iso(it["published"]),
                         "first_seen": iso(now), "image": https(it["image"], it["url"]), "image_caption": it["image_caption"],
                         "section": feeds.section_from_url(it["url"]), "cluster": None, "dated": it["dated"],
+                        "date_checked": it.get("date_checked", False),
                     }
                     new_urls.append(it["url"])
                     added += 1
@@ -265,6 +269,72 @@ def collect(sources, state, now, report):
             else:
                 print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
     return new_urls
+
+
+def check_dates(items, state, now, cutoff, limit=30):
+    """News with no date of its own must prove it is new before it is used.
+    - Links read from a homepage (sites with no feed) carry no date at all, and such pages often keep weeks-old
+      stories on show. Their own page is read for the publish date: kept only if it is recent; dropped if the date
+      is old or cannot be found.
+    - Sitemap entries that only give a "last changed" time (an old article edited today looks new), and feed items
+      with no date, are checked the same way; if their page shows no date they are kept as before.
+    At most `limit` pages per source per run; homepage links beyond that wait for the next run."""
+    seen = state.setdefault("seen", {})
+    out, checked = [], 0
+    for it in items:
+        if it["dated"] or it["url"] in state["articles"]:
+            out.append(it)
+            continue
+        from_home = bool(it.get("from_home"))
+        if checked >= limit:
+            if not from_home:
+                out.append(it)
+            continue
+        checked += 1
+        status, page = net.fetch(it["url"])
+        ex = extract.extract(page)
+        d = feeds.parse_date(ex.get("published"))
+        if d and cutoff <= d.timestamp() <= now.timestamp() + 3600:
+            it["published"], it["dated"] = d, True
+            if not it.get("image") and ex.get("image"):
+                it["image"] = ex["image"]
+            out.append(it)
+        elif d or from_home:
+            seen[it["url"]] = iso(now)  # old (or homepage link with no date): not news, and not looked at again
+        else:
+            it["date_checked"] = True  # sitemap entry whose page shows no date: kept as before
+            out.append(it)
+    return out
+
+
+def recheck_undated(state, now, limit=40):
+    """Stories already collected without a date (before dates were checked): read their pages once; drop the ones
+    that turn out to be old, and homepage links whose page shows no date at all."""
+    arts = state["articles"]
+    todo = [u for u, a in arts.items() if not a.get("dated", True) and not a.get("date_checked")][:limit]
+    if not todo:
+        return
+    cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
+    homepage_only = {sid for sid, info in state["feeds"].items()
+                     if info.get("urls") and all(u.startswith(feeds.HOMEPAGE) for u in info["urls"])}
+    dropped = 0
+    for u, ex in fetch_pages(todo).items():
+        a = arts[u]
+        a["date_checked"] = True
+        d = feeds.parse_date(ex.get("published"))
+        if d and d.timestamp() <= now.timestamp() + 3600:
+            a["published"], a["dated"] = iso(d), True
+        old = d is not None and d.timestamp() < cutoff
+        if old or (d is None and a["source"] in homepage_only):
+            c = state["clusters"].get(a.get("cluster"))
+            if c and u in c["articles"]:
+                c["articles"].remove(u)
+                if not c["articles"]:
+                    del state["clusters"][a["cluster"]]
+            del arts[u]
+            state.setdefault("seen", {})[u] = iso(now)
+            dropped += 1
+    print(f"  checked the dates of {len(todo)} undated stories, removed {dropped} old ones")
 
 
 # ---------------------------------------------------------------- 2. group
@@ -618,6 +688,13 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         mark_tried(arts[u], ex["status"])
         apply_page_date(arts[u], ex, now)
         note_page_photo(arts[u], ex, u)
+    # a story whose pages all turn out to be old (dates found only now) is not news: no brief
+    cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
+    old = [cid for cid in todo if all(arts[u].get("dated", True) and parse_iso(arts[u]["published"]).timestamp() < cutoff
+                                      for u in clusters[cid]["articles"])]
+    if old:
+        todo = [cid for cid in todo if cid not in old]
+        print(f"  skipped {len(old)} stories that turned out to be old news")
 
     schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
         "id": {"type": "STRING"}, "headline": {"type": "STRING"}, "summary": {"type": "STRING"},
@@ -807,9 +884,34 @@ def backfill_images(state, now, limit=60):
 
 
 # ---------------------------------------------------------------- 5. output
-def pick_image(state, c, sources_by_id):
+def fit_scores(state, c, idx):
+    """How well each article's headline agrees with the OTHER headlines of the same story (0..1). An article that
+    was grouped in by mistake (shares a few words, but is about something else) scores far below the rest."""
+    arts = state["articles"]
+    vecs = {u: idx.vec(arts[u]["title"]) for u in c["articles"]}
+    if len(vecs) < 3:
+        return {u: 1.0 for u in vecs}
+    total = {}
+    for v in vecs.values():
+        textsim.add_into(total, v)
+    out = {}
+    for u, v in vecs.items():
+        others = {k: total[k] - v.get(k, 0.0) for k in total}
+        out[u] = textsim.cosine(v, textsim.normalized(others))
+    return out
+
+
+def pick_image(state, c, sources_by_id, fit=None):
+    """The story's photo, and the article it comes from (listed first under বিস্তারিত). The earliest report with a
+    working photo is used, but only from an article whose headline clearly agrees with the rest of the story, so
+    a wrongly grouped article never gives the story its photo."""
     arts = state["articles"]
     ordered = sorted(c["articles"], key=lambda u: arts[u]["published"])
+    if fit and len(ordered) >= 3:
+        # the clearly fitting headlines first; then ones that fit less well; a far-off headline never gives the photo
+        best = max(fit.values())
+        strong = [u for u in ordered if fit.get(u, 0) >= best * 0.6]
+        ordered = strong + [u for u in ordered if u not in strong and fit.get(u, 0) >= best * 0.3]
     for u in ordered:
         img = https(arts[u].get("image", "")) if usable_image(arts[u]) else ""
         if img:
@@ -821,10 +923,11 @@ def pick_image(state, c, sources_by_id):
 
 def build_output(state, sources_by_id, now):
     arts, stories = state["articles"], []
+    idx = textsim.Index([a["title"] for a in arts.values()])
     for cid, c in state["clusters"].items():
         if not c.get("brief"):
             continue
-        primary, image = pick_image(state, c, sources_by_id)
+        primary, image = pick_image(state, c, sources_by_id, fit_scores(state, c, idx))
         dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
         times = sorted(parse_iso(arts[u]["published"]) for u in dated)
         last = max(parse_iso(arts[u]["published"]) for u in c["articles"])
@@ -955,6 +1058,8 @@ def main():
     print("1) Collecting")
     prune(state, now)
     new_urls = collect(sources, state, now, report)
+    recheck_undated(state, now)
+    new_urls = [u for u in new_urls if u in state["articles"]]
     print(f"2) Grouping same-event headlines {took()}")
     group(state, new_urls)
     print(f"3) AI editor: importance, category, duplicates {took()}")

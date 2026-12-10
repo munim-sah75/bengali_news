@@ -26,24 +26,36 @@ def _meta(page):
     return out
 
 
-def _walk(obj, found):
+FIELDS = ("articleBody", "headline", "articleSection", "image", "datePublished")
+
+
+def _walk(obj, found, articles):
     if isinstance(obj, dict):
+        kind = obj.get("@type")
+        kinds = kind if isinstance(kind, list) else [kind]
+        if any(isinstance(k, str) and ("Article" in k or k == "BlogPosting") for k in kinds):
+            articles.append(obj)
         for k, v in obj.items():
-            if k in ("articleBody", "headline", "articleSection", "image", "datePublished") and k not in found and v:
+            if k in FIELDS and k not in found and v:
                 found[k] = v
-            _walk(v, found)
+            _walk(v, found, articles)
     elif isinstance(obj, list):
         for v in obj:
-            _walk(v, found)
+            _walk(v, found, articles)
 
 
 def _ldjson(page):
-    found = {}
+    found, articles = {}, []
     for block in LDJSON_RE.findall(page):
         try:
-            _walk(json.loads(block.strip()), found)
+            _walk(json.loads(block.strip()), found, articles)
         except (ValueError, RecursionError):
             continue
+    # Pages often also describe OTHER articles (related news, "most read") in the same data. When the page names
+    # its own article, take the facts from that one only, so a related story's photo or date is never used.
+    if articles:
+        own = articles[0]
+        found = {k: own[k] for k in FIELDS if own.get(k)}
     img = found.get("image")
     if isinstance(img, dict):
         img = img.get("url", "")
@@ -83,6 +95,58 @@ class _ParaParser(HTMLParser):
     def handle_data(self, data):
         if self.in_p and not self.skip_depth:
             self.buf.append(data)
+
+
+BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+MONTHS = {
+    "জানুয়ারি": 1, "জানুয়ারী": 1, "জানুয়ারি": 1, "ফেব্রুয়ারি": 2, "ফেব্রুয়ারী": 2, "ফেব্রুয়ারি": 2,
+    "মার্চ": 3, "এপ্রিল": 4, "মে": 5, "জুন": 6, "জুলাই": 7, "আগস্ট": 8, "অগাস্ট": 8, "আগষ্ট": 8,
+    "সেপ্টেম্বর": 9, "অক্টোবর": 10, "নভেম্বর": 11, "ডিসেম্বর": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+}
+_MONTH_ALT = "|".join(sorted((re.escape(m) for m in MONTHS), key=len, reverse=True))
+# "০৮ অক্টোবর ২০২৬, ১১:০৪" / "24 November 2026 05:59 PM" / "২৪ নভেম্বর ২০২৬, ০৫:৫৯ পিএম"
+TEXT_DATE_RE = re.compile(
+    r"([0-9০-৯]{1,2})\s*(" + _MONTH_ALT + r")[,\s]+([0-9০-৯]{4})[,\s|]*(?:[^0-9০-৯<]{0,12})?"
+    r"(?:([0-9০-৯]{1,2})\s*[:.]\s*([0-9০-৯]{2})\s*(am|pm|এএম|পিএম|এ\.এম|পি\.এম)?)?",
+    re.I)
+PUBLISHED_LABEL_RE = re.compile(r"(প্রকাশ|প্রকাশিত|প্রকাশের সময়|Published)", re.I)
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _text_date(page):
+    """Publish date printed in the page text, for pages with no machine-readable date. Prefers a date that follows
+    a "প্রকাশ" label; otherwise the first date with a time after the headline (<h1>). A date in the site's top bar is
+    usually today's date, so dates before the headline are never used without the label."""
+    h1 = page.lower().find("<h1")
+    text = html.unescape(TAG_RE.sub(" ", page))
+    after = html.unescape(TAG_RE.sub(" ", page[h1:])) if h1 >= 0 else ""
+
+    def build(m):
+        try:
+            day, mon, year = int(m.group(1).translate(BN_DIGITS)), MONTHS[m.group(2).lower()], int(m.group(3).translate(BN_DIGITS))
+            hour = int(m.group(4).translate(BN_DIGITS)) if m.group(4) else 12
+            minute = int(m.group(5).translate(BN_DIGITS)) if m.group(5) else 0
+            half = (m.group(6) or "").lower().replace(".", "")
+            if half in ("pm", "পিএম") and hour < 12:
+                hour += 12
+            elif half in ("am", "এএম") and hour == 12:
+                hour = 0
+            if not (2000 <= year <= 2100 and 1 <= day <= 31 and hour < 24 and minute < 60):
+                return ""
+            return f"{year:04d}-{mon:02d}-{day:02d}T{hour:02d}:{minute:02d}:00+06:00"
+        except (KeyError, ValueError):
+            return ""
+
+    for lab in PUBLISHED_LABEL_RE.finditer(text):
+        m = TEXT_DATE_RE.search(text, lab.end(), lab.end() + 80)
+        if m and build(m):
+            return build(m)
+    for m in TEXT_DATE_RE.finditer(after[:6000]):
+        if m.group(4) and build(m):  # with a time: an article's own date line, not a stray date in the text
+            return build(m)
+    return ""
 
 
 def _clean_text(text):
@@ -126,5 +190,5 @@ def extract(page):
         text=_clean_text(text),
         section=meta.get("article:section") or ld.get("articleSection", ""),
         published=meta.get("article:published_time") or meta.get("datepublished")
-        or (ld.get("datePublished") if isinstance(ld.get("datePublished"), str) else "") or "",
+        or (ld.get("datePublished") if isinstance(ld.get("datePublished"), str) else "") or _text_date(page),
     )
