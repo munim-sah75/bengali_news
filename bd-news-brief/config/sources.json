@@ -47,7 +47,7 @@
     {"id": "ekusheytv", "name": "একুশে টেলিভিশন", "homepage": "https://www.ekushey-tv.com", "feeds": [], "enabled": true},
     {"id": "deshtv", "name": "দেশ টিভি", "homepage": "https://www.desh.tv", "feeds": [], "enabled": true},
     {"id": "banglavision", "name": "বাংলাভিশন", "homepage": "https://www.bvnews24.com", "feeds": [], "enabled": true},
-    {"id": "maasranga", "name": "মাছরাঙা টেলিভিশন", "homepage": "https://www.maasranga.tv", "feeds": [], "enabled": true},
+    {"id": "maasranga", "name": "মাছরাঙা টেলিভিশন", "homepage": "https://maasranga.tv", "feeds": ["https://maasranga.tv/feed/"], "enabled": true},
     {"id": "dhakatribunebn", "name": "ঢাকা ট্রিবিউন বাংলা", "homepage": "https://bangla.dhakatribune.com", "feeds": [], "enabled": true},
     {"id": "dailybangladesh", "name": "ডেইলি বাংলাদেশ", "homepage": "https://www.daily-bangladesh.com", "feeds": [], "enabled": true},
     {"id": "bd24live", "name": "বিডি২৪লাইভ", "homepage": "https://www.bd24live.com", "feeds": [], "enabled": true},
@@ -65,12 +65,16 @@
     {"id": "mytv", "name": "মাইটিভি", "homepage": "https://www.mytvbd.tv", "feeds": [], "enabled": true},
     {"id": "ekhontv", "name": "এখন টিভি", "homepage": "https://www.ekhon.tv", "feeds": [], "enabled": true},
     {"id": "starnews", "name": "স্টার নিউজ", "homepage": "https://starnews.com.bd", "feeds": [], "enabled": true},
+    {"id": "channelone", "name": "চ্যানেল ওয়ান", "homepage": "https://channelone.news", "feeds": [], "enabled": true},
     {"id": "dainikbangla", "name": "দৈনিক বাংলা", "homepage": "https://www.dainikbangla.com.bd", "feeds": [], "enabled": true},
     {"id": "protidinerbd", "name": "প্রতিদিনের বাংলাদেশ", "homepage": "https://www.protidinerbangladesh.com", "feeds": [], "enabled": true},
     {"id": "khaborerkagoj", "name": "খবরের কাগজ", "homepage": "https://www.khaborerkagoj.com", "feeds": [], "enabled": true},
-    {"id": "bdkhabor", "name": "বাংলাদেশের খবর", "homepage": "https://www.bangladesherkhabor.net", "feeds": [], "enabled": true},
+    {"id": "bdkhabor", "name": "বাংলাদেশের খবর", "homepage": "https://www.bangladesherkhabor.net", "feeds": ["homepage:https://www.bangladesherkhabor.net/"], "enabled": true},
     {"id": "azadi", "name": "দৈনিক আজাদী", "homepage": "https://dainikazadi.net", "feeds": [], "enabled": true},
     {"id": "purbokone", "name": "দৈনিক পূর্বকোণ", "homepage": "https://dainikpurbokone.net", "feeds": [], "enabled": true},
-    {"id": "sylheterdak", "name": "সিলেটের ডাক", "homepage": "https://sylheterdak.com.bd", "feeds": [], "enabled": true}
+    {"id": "sylheterdak", "name": "সিলেটের ডাক", "homepage": "https://sylheterdak.com.bd", "feeds": [], "enabled": true},
+    {"id": "karatoa", "name": "দৈনিক করতোয়া", "homepage": "https://www.dailykaratoa.com", "feeds": [], "enabled": true},
+    {"id": "suprobhat", "name": "সুপ্রভাত বাংলাদেশ", "homepage": "https://suprobhat.com", "feeds": [], "enabled": true},
+    {"id": "sharebiz", "name": "শেয়ার বিজ", "homepage": "https://www.sharebiz.net", "feeds": [], "enabled": true}
   ]
 }
