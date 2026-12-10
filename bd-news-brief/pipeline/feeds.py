@@ -186,12 +186,37 @@ def has_bangla(s):
     return any("\u0980" <= ch <= "\u09FF" for ch in s or "")
 
 
+HEAD_RE = re.compile(r"<(h[1-6]|strong|b)\b[^>]*>(.*?)</\1>", re.I | re.S)
+ALT_RE = re.compile(r"\balt=[\"']([^\"']{12,})[\"']", re.I)
+TITLE_ATTR_RE = re.compile(r"\btitle=[\"']([^\"']{12,})[\"']", re.I)
+
+
+def _nearby_title(page, m):
+    """Headline for a link with no text of its own (a card whose whole area is a link): the link's title
+    attribute, else the closest heading or bold text just before it, else the picture's description."""
+    t = TITLE_ATTR_RE.search(m.group(0))
+    if t and has_bangla(t.group(1)):
+        return strip_html(t.group(1))
+    start = max(0, m.start() - 1200)
+    prev = page.rfind("</a>", start, m.start())  # never reach back into the previous link's card
+    before = page[(prev + 4 if prev >= 0 else start):m.start()]
+    best = (-1, "")
+    for tag, group in ((HEAD_RE, 2), (ALT_RE, 1)):
+        for x in tag.finditer(before):
+            text = strip_html(x.group(group))
+            if len(text) >= 12 and has_bangla(text) and x.start() > best[0]:
+                best = (x.start(), text)  # the closest one before the link wins
+    return best[1]
+
+
 def homepage_items(home):
     """Fallback for sites with no feed: article links on the homepage (headline = link text)."""
     page = net.get(home)
     host = urllib.parse.urlsplit(home).netloc.replace("www.", "")
     items, seen = [], set()
-    for href, inner in A_RE.findall(page or ""):
+    page = page or ""
+    for m in A_RE.finditer(page):
+        href, inner = m.group(1), m.group(2)
         url = clean_url(urllib.parse.urljoin(home.rstrip("/") + "/", html.unescape(href.strip())))
         parts = urllib.parse.urlsplit(url)
         if parts.netloc.replace("www.", "") != host or url in seen:
@@ -199,7 +224,7 @@ def homepage_items(home):
         segs = [x for x in parts.path.split("/") if x]
         if not (len(segs) >= 2 or any(re.search(r"\d{4,}", x) for x in segs) or any(len(x) >= 25 for x in segs)):
             continue
-        title = strip_html(inner)
+        title = strip_html(inner) or _nearby_title(page, m)
         if len(title) < 12 or not has_bangla(title):
             continue
         seen.add(url)
