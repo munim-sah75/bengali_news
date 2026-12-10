@@ -249,10 +249,15 @@ fun renderCard(context: Context, s: Story, photo: Bitmap?, brand: Int, withSumma
     // --- footer
     c.drawRect(PAD, lineY, CARD_W - PAD, lineY + 2f, Paint().apply { color = 0xFFE4E0D8.toInt() })
     drawLogo(context, c, RectF(logoLeft, logoTop, logoLeft + logo, logoTop + logo), brand)
-    val nameP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF1C1B19.toInt(); textSize = nameSize; typeface = bold; textAlign = Paint.Align.CENTER
-    }
-    c.drawText("সারকথা", logoLeft + logo / 2f, footBottom, nameP)
+    // the app name as in the app's menu: "সার" in dark text, "কথা" in the chosen colour
+    val nameP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = nameSize; typeface = bold }
+    val w1 = nameP.measureText("সার")
+    val w2 = nameP.measureText("কথা")
+    val nameX = logoLeft + logo / 2f - (w1 + w2) / 2f
+    nameP.color = 0xFF1C1B19.toInt()
+    c.drawText("সার", nameX, footBottom, nameP)
+    nameP.color = brand
+    c.drawText("কথা", nameX + w1, footBottom, nameP)
     val metaP = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF6B675F.toInt(); textSize = 32f; typeface = regular }
     val metaW = (logoLeft - PAD - 24f).toInt()
     // line 1: every outlet that reported it (as many names as fit, then "ও আরও Nটি")

@@ -878,9 +878,15 @@ private fun SettingsScreen(
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     var writing by rememberSaveable { mutableStateOf(false) }
+    var customizing by rememberSaveable { mutableStateOf(false) }
     if (writing) {
         BackHandler { writing = false }
         FeedbackScreen(onSend = onFeedback, onClose = { writing = false })
+        return
+    }
+    if (customizing) {
+        BackHandler { customizing = false }
+        CustomizeScreen(themeMode, onTheme, accent, onAccent, onClose = { customizing = false })
         return
     }
     Surface(color = colors.background, modifier = Modifier.fillMaxSize()) {
@@ -904,68 +910,35 @@ private fun SettingsScreen(
                 Text("সেটিংস", style = type.titleLarge, fontWeight = FontWeight.Bold, color = colors.onBackground)
             }
 
-            SettingsCard("ব্যক্তিগতকরণ") {
-                Text(
-                    "থিম",
-                    style = type.labelLarge,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 2.dp),
-                )
-                listOf(
-                    THEME_PHONE to "ফোনের সেটিং অনুযায়ী",
-                    THEME_LIGHT to "লাইট (হালকা)",
-                    THEME_DARK to "ডার্ক (গাঢ়)",
-                ).forEach { (mode, label) ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onTheme(mode) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        RadioButton(selected = themeMode == mode, onClick = { onTheme(mode) })
-                        Text(label, style = type.bodyLarge, color = colors.onSurface)
-                    }
-                }
-                HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), color = colors.surfaceVariant)
-                Text(
-                    "রং",
-                    style = type.labelLarge,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 20.dp, bottom = 4.dp),
-                )
+            SettingsCard("কাস্টমাইজেশন") {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { customizing = true }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
                 ) {
-                    ACCENTS.forEach { a ->
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onAccent(a.id) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(a.brand),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (accent == a.id) {
-                                    Icon(Icons.Filled.Check, contentDescription = "বেছে নেওয়া", tint = Color.White)
-                                }
-                            }
-                            Text(
-                                a.name,
-                                style = type.labelMedium,
-                                fontWeight = if (accent == a.id) FontWeight.Bold else FontWeight.Normal,
-                                color = colors.onSurface,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
+                    Column(Modifier.weight(1f)) {
+                        Text("থিম ও রং", style = type.bodyLarge, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                        val themeName = when (themeMode) {
+                            THEME_LIGHT -> "লাইট"
+                            THEME_DARK -> "ডার্ক"
+                            else -> "ফোনের সেটিং অনুযায়ী"
                         }
+                        Text(
+                            "এখন: $themeName · ${accentOf(accent).name}",
+                            style = type.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
                     }
+                    Box(
+                        Modifier
+                            .padding(start = 12.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(accentOf(accent).brand),
+                    )
                 }
             }
 
@@ -997,6 +970,96 @@ private fun SettingsScreen(
                     color = colors.onSurfaceVariant,
                     modifier = Modifier.padding(start = 10.dp),
                 )
+            }
+        }
+    }
+}
+
+/** Customisation: theme (phone / light / dark) and the app colour. Opened from Settings. */
+@Composable
+private fun CustomizeScreen(
+    themeMode: Int,
+    onTheme: (Int) -> Unit,
+    accent: Int,
+    onAccent: (Int) -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    Surface(color = colors.background, modifier = Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(8.dp)) {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "ফিরে যান", tint = colors.onBackground)
+                }
+                Text("কাস্টমাইজেশন", style = type.titleLarge, fontWeight = FontWeight.Bold, color = colors.onBackground)
+            }
+
+            SettingsCard("থিম") {
+                listOf(
+                    THEME_PHONE to "ফোনের সেটিং অনুযায়ী",
+                    THEME_LIGHT to "লাইট (হালকা)",
+                    THEME_DARK to "ডার্ক (গাঢ়)",
+                ).forEach { (mode, label) ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onTheme(mode) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        RadioButton(selected = themeMode == mode, onClick = { onTheme(mode) })
+                        Text(label, style = type.bodyLarge, color = colors.onSurface)
+                    }
+                }
+            }
+
+            SettingsCard("রং") {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
+                ) {
+                    ACCENTS.forEach { a ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onAccent(a.id) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(a.brand),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (accent == a.id) {
+                                    Icon(Icons.Filled.Check, contentDescription = "বেছে নেওয়া", tint = Color.White)
+                                }
+                            }
+                            Text(
+                                a.name,
+                                style = type.labelMedium,
+                                fontWeight = if (accent == a.id) FontWeight.Bold else FontWeight.Normal,
+                                color = colors.onSurface,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
