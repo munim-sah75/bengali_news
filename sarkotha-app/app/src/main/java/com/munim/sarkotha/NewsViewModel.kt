@@ -19,6 +19,7 @@ data class UiState(
     val newVersionNotes: String = "", // its "what's new" text
     val topRequest: Int = 0,        // goes up each time the list should jump to the newest story
     val themeMode: Int = THEME_PHONE,
+    val accent: Int = ACCENT_GREEN,
 )
 
 /** Coming back to the app after this long counts as a new visit: fresh news, from the top. */
@@ -36,7 +37,9 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
     private val settings = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
 
     init {
-        _state.update { it.copy(themeMode = settings.getInt("theme", THEME_PHONE)) }
+        _state.update {
+            it.copy(themeMode = settings.getInt("theme", THEME_PHONE), accent = settings.getInt("accent", ACCENT_GREEN))
+        }
         refresh()
         checkForUpdate()
     }
@@ -89,6 +92,11 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
     fun setTheme(mode: Int) {
         settings.edit().putInt("theme", mode).apply()
         _state.update { it.copy(themeMode = mode) }
+    }
+
+    fun setAccent(id: Int) {
+        settings.edit().putInt("accent", id).apply()
+        _state.update { it.copy(accent = id) }
     }
 
     fun selectCategory(id: String) {

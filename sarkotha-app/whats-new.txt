@@ -1,7 +1,4 @@
-• New app icon with সার / কথা on it.
-• The app now opens at the newest story. A "go back" button takes you to where you stopped reading (it hides after 3 swipes).
-• Refreshing, or coming back after 10 minutes, also starts from the newest story.
-• Settings (⚙ at the bottom of the menu): choose Light, Dark, or follow your phone.
-• Send feedback right from the app. No email needed.
-• App logo in the menu, and a logo screen when the app opens.
-• When an update is available, you can see what is new before downloading.
+• Share a story as a picture card: photo, headline, one-line summary, source and date, with the Sarkotha logo. Save it to your gallery or send it to any app. The summary line can be turned off.
+• Swipe right anywhere on a story to open the menu.
+• Tapping the photo no longer opens the website by mistake while swiping. Tap the small photo credit on the photo to open the source.
+• New Personalisation section in Settings: pick a colour (green, red, blue or yellow) along with Light or Dark theme.

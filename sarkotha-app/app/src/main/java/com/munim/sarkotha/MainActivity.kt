@@ -15,6 +15,8 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -80,6 +83,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.Image
@@ -97,6 +103,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
     private val vm: NewsViewModel by viewModels()
@@ -121,7 +128,7 @@ class MainActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
                 onDispose {}
             }
-            SarkothaTheme(state.themeMode) {
+            SarkothaTheme(state.themeMode, state.accent) {
                 NewsScreen(vm)
             }
         }
@@ -195,6 +202,7 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showWhatsNew by rememberSaveable { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf<Story?>(null) } // the story whose share card is open
     val scope = rememberCoroutineScope()
 
     val usedCategories = remember(feed) {
@@ -285,7 +293,37 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
     Box(
         Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .pointerInput(Unit) {
+                // A swipe to the right that is mostly sideways (at least twice as far sideways as up or down, so
+                // within about 25 degrees of flat) opens the menu. Anything steeper is a story swipe, as before.
+                val slop = viewConfiguration.touchSlop
+                val openAt = 56.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var dx = 0f
+                    var dy = 0f
+                    var mine = false
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val d = change.positionChange()
+                        dx += d.x
+                        dy += d.y
+                        if (!mine) {
+                            if (abs(dx) < slop && abs(dy) < slop) continue
+                            if (dx > 0f && dx > 2f * abs(dy)) mine = true else break
+                        }
+                        change.consume() // ours now: the story list does not move
+                        if (2f * abs(dy) > dx) break
+                        if (dx > openAt) {
+                            scope.launch { drawerState.open() }
+                            break
+                        }
+                    }
+                }
+            },
     ) {
         when {
             feed == null && state.refreshing -> CircularProgressIndicator(Modifier.align(Alignment.Center))
@@ -303,7 +341,7 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                     StoryPage(
                         s = story,
                         onOpen = { url -> openUrl(context, url) },
-                        onShare = { shareStory(context, story) },
+                        onShare = { sharing = story },
                     )
                 } else {
                     EndPage(empty = stories.isEmpty())
@@ -382,11 +420,21 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         )
     }
 
+    sharing?.let { story ->
+        ShareCardDialog(
+            s = story,
+            onTextShare = { shareStory(context, story); sharing = null },
+            onClose = { sharing = null },
+        )
+    }
+
     if (showSettings) {
         BackHandler { showSettings = false }
         SettingsScreen(
             themeMode = state.themeMode,
             onTheme = vm::setTheme,
+            accent = state.accent,
+            onAccent = vm::setAccent,
             onFeedback = { message, contact, done -> vm.sendFeedback(message, contact, done) },
             onClose = { showSettings = false },
         )
@@ -404,11 +452,12 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
         val overlap = 22.dp
 
         // photo (or a plain coloured panel when there is none)
+        // the photo itself does not react to taps (a tap there was too easy to hit while swiping or reaching
+        // for the menu button); the small photo-credit tag on it opens the source instead
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(imageHeight)
-                .clickable(enabled = s.sources.isNotEmpty()) { s.sources.firstOrNull()?.let { onOpen(it.url) } },
+                .height(imageHeight),
         ) {
             var imageFailed by remember(s.id) { mutableStateOf(false) }
             if (s.imageUrl != null && !imageFailed) {
@@ -459,7 +508,19 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
                     .padding(start = 16.dp, end = 16.dp, bottom = overlap + 10.dp),
             ) {
                 if (s.categoryName.isNotBlank()) Pill(s.categoryName)
-                Spacer(Modifier.weight(1f))
+                val credit = s.imageCredit ?: s.sources.firstOrNull()?.name?.let { "ছবি: $it" }
+                val link = s.sources.firstOrNull()?.url
+                if (s.imageUrl != null && !imageFailed && credit != null && link != null) {
+                    // takes the free space and sits at its right end, next to the share button
+                    Box(
+                        Modifier.weight(1f).padding(start = 8.dp, end = 8.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        CreditTag(credit) { onOpen(link) }
+                    }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
                 RoundButton(Icons.Filled.Share, "শেয়ার", onClick = onShare)
             }
         }
@@ -548,12 +609,7 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
                     }
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val credit = s.imageCredit
-                    if (credit != null && s.imageUrl != null) {
-                        Text(credit, style = type.labelSmall, color = colors.onSurfaceVariant, modifier = Modifier.weight(1f))
-                    } else {
-                        Spacer(Modifier.weight(1f))
-                    }
+                    Spacer(Modifier.weight(1f)) // the photo credit is shown on the photo itself
                     Text(
                         "সংক্ষেপ: সারকথা",
                         style = type.labelSmall,
@@ -730,6 +786,27 @@ private fun Pill(text: String) {
     }
 }
 
+/** Dark tag on the photo with its credit; tapping it opens the source article. */
+@Composable
+private fun CreditTag(text: String, onClick: () -> Unit) {
+    Surface(
+        color = Color.Black.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(50),
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            "$text ↗",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+        )
+    }
+}
+
 @Composable
 private fun Banner(text: String, strong: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
@@ -770,14 +847,14 @@ private fun RetryBox(onRetry: () -> Unit) {
 }
 
 
-/** The app icon (green square with the brief and সার / কথা), for use inside the app. */
+/** The app icon (a square in the chosen colour with the brief and সার / কথা), for use inside the app. */
 @Composable
 fun AppLogo(sizeDp: Int) {
     Box(
         Modifier
             .size(sizeDp.dp)
             .clip(RoundedCornerShape((sizeDp * 0.26f).dp))
-            .background(Color(0xFF0B6E4F)),
+            .background(LocalBrand.current),
         contentAlignment = Alignment.Center,
     ) {
         // the drawing is made for a 108-unit box of which the middle 72 is shown
@@ -793,6 +870,8 @@ fun AppLogo(sizeDp: Int) {
 private fun SettingsScreen(
     themeMode: Int,
     onTheme: (Int) -> Unit,
+    accent: Int,
+    onAccent: (Int) -> Unit,
     onFeedback: (message: String, contact: String, done: (Boolean) -> Unit) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -825,7 +904,13 @@ private fun SettingsScreen(
                 Text("সেটিংস", style = type.titleLarge, fontWeight = FontWeight.Bold, color = colors.onBackground)
             }
 
-            SettingsCard("থিম") {
+            SettingsCard("ব্যক্তিগতকরণ") {
+                Text(
+                    "থিম",
+                    style = type.labelLarge,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 2.dp),
+                )
                 listOf(
                     THEME_PHONE to "ফোনের সেটিং অনুযায়ী",
                     THEME_LIGHT to "লাইট (হালকা)",
@@ -840,6 +925,46 @@ private fun SettingsScreen(
                     ) {
                         RadioButton(selected = themeMode == mode, onClick = { onTheme(mode) })
                         Text(label, style = type.bodyLarge, color = colors.onSurface)
+                    }
+                }
+                HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), color = colors.surfaceVariant)
+                Text(
+                    "রং",
+                    style = type.labelLarge,
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 20.dp, bottom = 4.dp),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                ) {
+                    ACCENTS.forEach { a ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onAccent(a.id) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(a.brand),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (accent == a.id) {
+                                    Icon(Icons.Filled.Check, contentDescription = "বেছে নেওয়া", tint = Color.White)
+                                }
+                            }
+                            Text(
+                                a.name,
+                                style = type.labelMedium,
+                                fontWeight = if (accent == a.id) FontWeight.Bold else FontWeight.Normal,
+                                color = colors.onSurface,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
                     }
                 }
             }
