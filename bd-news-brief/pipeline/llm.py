@@ -36,6 +36,7 @@ class Gemini:
         self.quick = False       # True when Gemini was down in a recent run: fewer retries, less waiting
         self.timeout = config.GEMINI_TIMEOUT_S  # Gemma (same server) keeps the longer GEMMA_TIMEOUT_S
         self.all_down = False    # True when every model failed in this run
+        self.fails = {}          # model -> busy/down errors in this run (a model that keeps failing is set aside)
 
     def usable(self, model):
         limit = config.model_daily_limit(model)
@@ -132,7 +133,9 @@ class Gemini:
                 time.sleep(wait)
                 continue
             if status in (0, 500, 502, 503, 504):
-                if attempts >= 4 or (self.quick and attempts >= 2):
+                self.fails[model] = self.fails.get(model, 0) + 1
+                flaky = self.fails[model] >= config.GEMINI_FAILS_PER_MODEL and self._first_usable(idx + 1) is not None
+                if attempts >= 4 or (self.quick and attempts >= 2) or flaky:
                     self.down.add(model)
                     nxt = self._switch(idx, "keeps failing")
                     if nxt is not None:

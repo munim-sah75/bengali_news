@@ -105,6 +105,9 @@ GROQ_REWRITE_IMPORTANCE = 6    # briefs from the backup with at least this impor
 # (Changed 10 Dec 2026: Gemini 120 -> 90. Set GEMINI_TIMEOUT_S back to 120 to undo.)
 GEMINI_TIMEOUT_S = _int("GEMINI_TIMEOUT_S", 90)
 GEMMA_TIMEOUT_S = _int("GEMMA_TIMEOUT_S", 120)
+# A Gemini model that fails this many times in one run (even if it answers in between) is set aside for the rest
+# of that run, and the next Gemini model takes over. (Added 10 Dec 2026; set to 99 to undo.)
+GEMINI_FAILS_PER_MODEL = _int("GEMINI_FAILS_PER_MODEL", 5)
 # A run stops starting new AI requests after this many minutes (stories wait for the next run), so an outage
 # cannot make one run take a quarter of an hour.
 AI_TIME_LIMIT_MIN = _int("AI_TIME_LIMIT_MIN", 10)
