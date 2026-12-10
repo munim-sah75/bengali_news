@@ -113,6 +113,10 @@ GEMINI_FAILS_PER_MODEL = _int("GEMINI_FAILS_PER_MODEL", 5)
 AI_TIME_LIMIT_MIN = _int("AI_TIME_LIMIT_MIN", 10)
 # A backup that failed (busy, down, timed out) is skipped for this many minutes in the next runs.
 HELPER_REST_MIN = _int("HELPER_REST_MIN", 50)
+# Slow backups (OVHcloud, Z.ai: often over a minute per answer in an outage) are only started in the first this
+# many minutes of a run. (Added 10 Dec 2026 with the new order Gemma -> Groq -> OVHcloud/Z.ai -> OpenRouter;
+# set to 10 to undo this part.)
+SLOW_BACKUP_START_MIN = _int("SLOW_BACKUP_START_MIN", 6)
 
 
 def model_daily_limit(model):

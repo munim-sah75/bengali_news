@@ -370,7 +370,8 @@ class Compat:
         self.last_sent = {}             # model -> time of its last request (spacing for per-model limits)
         self.json_mode = True           # ask for a JSON answer; dropped if the service does not take it
         self.reasoning = reasoning      # gpt-oss: "reasoning_effort": low keeps answers fast
-        self.after_groq = False         # True: tried only after Groq too (a small daily allowance)
+        self.after_groq = False         # True: tried only after Groq (Groq is faster; see run.pick_ai)
+        self.slow = False               # True: answers can take over a minute, so only started early in a run
         self.extra = dict(extra or {})  # service-specific settings (dropped if the service refuses them)
         self.timeout = timeout          # seconds; a slow answer during an outage is not worth a long wait
 
@@ -533,6 +534,10 @@ def make_helpers():
         role=small("backup OpenRouter", "openrouter", 30, 1, 4, 1200, 2, False))
     last.after_groq = True
     helpers.append(last)
+    for h in helpers:
+        if isinstance(h, Compat) and h.label in ("OVHcloud", "Z.ai"):
+            h.after_groq = True  # changed 10 Dec 2026: Groq (fast, two models) now comes before these
+            h.slow = True
     return [h for h in helpers if h.ready]
 
 

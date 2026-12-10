@@ -351,8 +351,8 @@ def gemini_out(ai):
 
 
 def pick_ai(ai, backup):
-    """Gemini first; then the free backups in order (Gemma, OVHcloud, Z.ai, ...) and last Groq, each only when
-    the one before is out for this run. None = stop AI work."""
+    """Gemini first; then Gemma, then Groq (fast), then the slow backups (OVHcloud, Z.ai) and OpenRouter, each
+    only when the one before is out for this run. Slow backups are only started early in a run. None = stop."""
     limit = getattr(ai, "deadline", None)
     if limit and time.time() > limit:
         if not getattr(ai, "late_said", False):
@@ -365,9 +365,16 @@ def pick_ai(ai, backup):
     helpers = list(getattr(ai, "helpers", []))
     order = ([h for h in helpers if not getattr(h, "after_groq", False)] + [backup]
              + [h for h in helpers if getattr(h, "after_groq", False)])
+    late = time.time() > limit - (config.AI_TIME_LIMIT_MIN - config.SLOW_BACKUP_START_MIN) * 60 if limit else False
     for helper in order:
-        if helper is not None and helper.available:
-            return helper
+        if helper is None or not helper.available:
+            continue
+        if late and getattr(helper, "slow", False):
+            if not getattr(helper, "late_said", False):
+                helper.late_said = True
+                print(f"  ! {helper.label} is slow (over a minute per answer); not started this late in the run")
+            continue
+        return helper
     return None
 
 
