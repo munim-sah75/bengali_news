@@ -311,10 +311,11 @@ def check_dates(items, state, now, cutoff, limit=30):
 def recheck_undated(state, now, limit=60):
     """Stories already collected without a date (before dates were checked): read their pages once; drop the ones
     that turn out to be old, and homepage links whose page shows no date at all.
-    Articles of stories that are on show in the app (they have a brief) are checked first."""
+    Only articles of stories on show in the app (they have a brief): the rest are checked before a brief is written
+    for them, and leave the data after 36 hours anyway."""
     arts, clusters = state["articles"], state["clusters"]
-    todo = [u for u, a in arts.items() if not a.get("dated", True) and not a.get("date_checked")]
-    todo.sort(key=lambda u: 0 if clusters.get(arts[u].get("cluster"), {}).get("brief") else 1)
+    todo = [u for u, a in arts.items() if not a.get("dated", True) and not a.get("date_checked")
+            and clusters.get(a.get("cluster"), {}).get("brief")]
     left = max(0, len(todo) - limit)
     todo = todo[:limit]
     if not todo:
@@ -945,7 +946,7 @@ def photo_hash(data):
             if side < 16:
                 return None
             left, top = (w - side) // 2, (h - side) // 2
-            px = list(im.crop((left, top, left + side, top + side)).resize((9, 8), Image.LANCZOS).getdata())
+            px = im.crop((left, top, left + side, top + side)).resize((9, 8), Image.LANCZOS).tobytes()
             bits = 0
             for r in range(8):
                 for col in range(8):
@@ -1192,7 +1193,6 @@ def main():
     backup = None if args.mock else llm.Groq()
     if backup is not None and not backup.key:
         backup = None  # no GROQ_API_KEY secret: no emergency backup
-    ai.deadline = time.time() + config.AI_TIME_LIMIT_MIN * 60
     if not args.mock:
         ai.helpers = llm.make_helpers()  # free backups tried in order when Gemini is out
         resting = state.setdefault("helpers_failed", {})
@@ -1242,6 +1242,8 @@ def main():
     new_urls = [u for u in new_urls if u in state["articles"]]
     print(f"2) Grouping same-event headlines {took()}")
     group(state, new_urls)
+    # the AI time limit counts from here, so a slow collecting step never eats into the AI's time
+    ai.deadline = time.time() + config.AI_TIME_LIMIT_MIN * 60
     print(f"3) AI editor: importance, category, duplicates {took()}")
     run_editor(state, ai, backup)
     print(f"4) AI briefs {took()}")
