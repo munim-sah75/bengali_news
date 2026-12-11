@@ -11,6 +11,7 @@ Usage:
 import argparse
 import hashlib
 import html
+import io
 import json
 import math
 import urllib.parse
@@ -868,6 +869,151 @@ def verify_images(state, limit=120):
     print(f"  checked {len(todo)} photo links, {bad} did not load" + (f", {swapped} replaced by the article page's photo" if swapped else ""))
 
 
+SIZE_SUFFIX_RE = re.compile(r"([-_](\d{2,4}x\d{2,4}|thumb|thumbnail|small|medium|large|scaled|og|fb))+$", re.I)
+
+
+def photo_core(url):
+    """The photo's own file name, without folder, size suffix ("-768x432") or extension: the part that stays the
+    same in every copy of one photo on a site."""
+    name = urllib.parse.unquote(url.split("?")[0].rstrip("/").rsplit("/", 1)[-1])
+    name = name.rsplit(".", 1)[0]
+    return SIZE_SUFFIX_RE.sub("", name)
+
+
+def confirm_photos(state, sources_by_id, limit=40):
+    """Double-check the one photo chosen for each story against the article's own page. The news list (feed or
+    sitemap) can pair an article with the wrong photo; the page shows what the outlet really used. If the list's
+    photo is nowhere on the page, the page's own main photo is used instead. Each article page is read once."""
+    arts, clusters = state["articles"], state["clusters"]
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {https(u).split("?")[0] for u in raw}
+    todo = []
+    shown = sorted((c for c in clusters.values() if c.get("brief")),
+                   key=lambda c: max(arts[u]["published"] for u in c["articles"]), reverse=True)
+    for c in shown:
+        u, image = pick_image(state, c, sources_by_id, fit_scores(state, c, idx), stand_ins)
+        if image and not arts[u].get("photo_confirmed") and len(photo_core(arts[u]["image"])) >= 6:
+            todo.append(u)
+        if len(todo) >= limit:
+            break
+    if not todo:
+        return
+
+    def one(u):
+        status, page = net.fetch(u)
+        return u, status, page
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(one, todo))
+    replaced = 0
+    for u, status, page in results:
+        a = arts[u]
+        if status != 200 or not page:
+            a["confirm_tries"] = a.get("confirm_tries", 0) + 1
+            a["photo_confirmed"] = a["confirm_tries"] >= 3  # page not reachable: keep the photo
+            continue
+        a["photo_confirmed"] = True
+        if photo_core(a["image"]) in page:
+            continue  # the list's photo is on the article page: correct
+        own = https(extract.extract(page).get("image", ""), u)
+        if own and own.split("?")[0] not in stand_ins and photo_core(own) != photo_core(a["image"]):
+            a["image"] = own
+            a["image_caption"] = ""
+            a.pop("image_ok", None)
+            a.pop("image_check", None)
+            replaced += 1
+    print(f"  double-checked {len(results)} story photos against their article pages, {replaced} replaced by the page's own photo")
+
+
+def photo_hash(data):
+    """Fingerprints of a photo: 64-bit difference hashes of its middle part at four sizes. Copies of one photo -
+    resized, re-compressed, cropped a little differently or with an outlet's logo strip - get a nearly equal
+    fingerprint at one of the sizes. Returns a list of 4 numbers, or None."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.draft("L", (320, 320))
+        im = im.convert("L")
+        w, h = im.size
+        out = []
+        for part in (0.5, 0.6, 0.7, 0.8):
+            side = int(min(w, h) * part)
+            if side < 16:
+                return None
+            left, top = (w - side) // 2, (h - side) // 2
+            px = list(im.crop((left, top, left + side, top + side)).resize((9, 8), Image.LANCZOS).getdata())
+            bits = 0
+            for r in range(8):
+                for col in range(8):
+                    bits = (bits << 1) | (px[r * 9 + col] > px[r * 9 + col + 1])
+            out.append(bits)
+        return out
+    except Exception:
+        return None
+
+
+def photo_distance(a, b):
+    """Smallest number of differing bits between two photos' fingerprints, over all size pairs (0 = same)."""
+    return min(bin(x ^ y).count("1") for x in a for y in b)
+
+
+SAME_PHOTO_BITS = 10  # fingerprints this close (out of 64) are the same photo
+
+
+def agree_photos(state, sources_by_id, limit=15, per_story=6):
+    """For stories covered by 3+ outlets with photos: download their photos and prefer the one that SEVERAL outlets
+    use (usually the news agency's photo of the event). An outlet's own unrelated illustration (a file photo) is
+    used by nobody else, so it loses. If no two outlets share a photo, nothing changes. No AI is used."""
+    arts, clusters = state["articles"], state["clusters"]
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {https(u).split("?")[0] for u in raw}
+    work = []
+    shown = sorted((c for c in clusters.values() if c.get("brief")),
+                   key=lambda c: max(arts[u]["published"] for u in c["articles"]), reverse=True)
+    for c in shown:
+        fit = fit_scores(state, c, idx)
+        cands, used = [], set()
+        for u in photo_order(state, {**c, "agreed_photo": None}, fit, stand_ins)[0]:
+            if arts[u]["source"] not in used:
+                used.add(arts[u]["source"])
+                cands.append(u)
+        cands = cands[:per_story]
+        key = "|".join(sorted(cands))
+        if len(cands) < 3 or c.get("agree_key") == key:
+            continue
+        work.append((c, cands, key, fit))
+        if len(work) >= limit:
+            break
+    if not work:
+        return
+    need = sorted({u for _, cands, _, _ in work for u in cands
+                   if "photo_hash" not in arts[u] or arts[u].get("hash_of") != arts[u]["image"]})
+
+    def one(u):
+        data = net.image_bytes(https(arts[u]["image"]))
+        return u, (photo_hash(data) if data else None)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for u, h in pool.map(one, need):
+            arts[u]["photo_hash"], arts[u]["hash_of"] = h, arts[u]["image"]
+    switched = 0
+    for c, cands, key, fit in work:
+        hashes = {u: arts[u].get("photo_hash") for u in cands if arts[u].get("photo_hash") is not None}
+        votes = {u: sum(1 for v, hv in hashes.items() if v != u and photo_distance(h, hv) <= SAME_PHOTO_BITS)
+                 for u, h in hashes.items()}
+        before = pick_image(state, c, sources_by_id, fit, stand_ins)[0]
+        best = max(votes.values(), default=0)
+        c["agreed_photo"] = next((u for u in cands if votes.get(u) == best), None) if best >= 1 else None
+        c["agree_key"] = key  # decided; looked at again only when the story gets other photos
+        switched += pick_image(state, c, sources_by_id, fit, stand_ins)[0] != before
+    print(f"  compared photos of {len(work)} stories across outlets, {switched} now use a photo several outlets share")
+
+
 def backfill_images(state, now, limit=60):
     """Briefs without a working photo: look at the other outlets' pages for one (a few per run)."""
     arts, jobs = state["articles"], []
@@ -917,25 +1063,37 @@ def shared_images(state, min_stories=3):
     return {img for img, cl in seen.items() if len(cl) >= min_stories}
 
 
-def pick_image(state, c, sources_by_id, fit=None, stand_ins=frozenset()):
-    """The story's photo, and the article it comes from (listed first under বিস্তারিত). The earliest report with a
-    working photo is used, but only from an article whose headline clearly agrees with the rest of the story, so
-    a wrongly grouped article never gives the story its photo."""
+def photo_order(state, c, fit=None, stand_ins=frozenset()):
+    """Articles of a story that may give its photo, best first: the earliest reports whose headline clearly agrees
+    with the story, then ones that agree less well; a far-off headline or a site's stand-in picture never."""
     arts = state["articles"]
     ordered = sorted(c["articles"], key=lambda u: arts[u]["published"])
     if fit and len(ordered) >= 3:
-        # the clearly fitting headlines first; then ones that fit less well; a far-off headline never gives the photo
         best = max(fit.values())
         strong = [u for u in ordered if fit.get(u, 0) >= best * 0.6]
         ordered = strong + [u for u in ordered if u not in strong and fit.get(u, 0) >= best * 0.3]
+    out = []
     for u in ordered:
         img = https(arts[u].get("image", "")) if usable_image(arts[u]) else ""
-        if img and img.split("?")[0] in stand_ins:
-            continue
-        if img:
-            src = sources_by_id.get(arts[u]["source"], {})
-            return u, {"url": img, "credit": f"ছবি: {src.get('name', arts[u]['source'])}",
-                       "source": src.get("name", ""), "caption": arts[u].get("image_caption", "")[:200]}
+        if img and img.split("?")[0] not in stand_ins:
+            out.append(u)
+    # a photo that several outlets use (an agency photo of the event) beats one outlet's own illustration
+    agreed = c.get("agreed_photo")
+    if agreed in out:
+        out.remove(agreed)
+        out.insert(0, agreed)
+    return out, ordered
+
+
+def pick_image(state, c, sources_by_id, fit=None, stand_ins=frozenset()):
+    """The story's photo, and the article it comes from (listed first under বিস্তারিত)."""
+    arts = state["articles"]
+    with_photo, ordered = photo_order(state, c, fit, stand_ins)
+    if with_photo:
+        u = with_photo[0]
+        src = sources_by_id.get(arts[u]["source"], {})
+        return u, {"url": https(arts[u]["image"]), "credit": f"ছবি: {src.get('name', arts[u]['source'])}",
+                   "source": src.get("name", ""), "caption": arts[u].get("image_caption", "")[:200]}
     return (ordered[0] if ordered else None), None
 
 
@@ -1090,6 +1248,8 @@ def main():
     write_briefs(state, ai, sources_by_id, now, backup)
     verify_images(state)
     backfill_images(state, now)
+    agree_photos(state, sources_by_id)
+    confirm_photos(state, sources_by_id)
     verify_images(state)
     print(f"5) Writing output {took()}")
     ai_day["calls"] += ai.calls

@@ -105,6 +105,30 @@ def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
             return 0, None
 
 
+def image_bytes(url, max_bytes=4_000_000):
+    """Download a photo (politely, like pages) to compare it with other outlets' photos. None on any failure."""
+    if os.environ.get("FIXTURE_DIR") or not allowed(url):
+        return None
+    host = urllib.parse.urlsplit(url).netloc
+    if _host_fails.get(host, 0) >= MAX_HOST_FAILS:
+        return None
+    with _guard:
+        lock = _locks.setdefault(host, threading.Lock())
+    with lock:
+        wait = MIN_INTERVAL - (time.time() - _last.get(host, 0))
+        if wait > 0:
+            time.sleep(wait)
+        _last[host] = time.time()
+        req = urllib.request.Request(ascii_url(url), headers={"User-Agent": config.USER_AGENT, "Accept": "image/*"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                if not r.headers.get("Content-Type", "image/").lower().startswith(("image/", "application/octet")):
+                    return None
+                return r.read(max_bytes)
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
+            return None
+
+
 PHOTO_PROBLEMS = Counter()  # (website, what it answered) -> count, shown in report.json
 
 
