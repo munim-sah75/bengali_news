@@ -718,6 +718,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
     done = off_topic_n = 0
+    off_topic_eg = []
     by_helper = {}
     pos, announced = 0, False
     while pos < len(todo):
@@ -787,6 +788,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             if off_topic(headline, [arts[u]["title"] for u in picks[cid]]) and not c.get("off_topic_once"):
                 c["off_topic_once"] = True  # written again next run; a second such brief is kept
                 off_topic_n += 1
+                if len(off_topic_eg) < 2:
+                    off_topic_eg.append(f"AI: {headline[:50]} | outlet: {arts[picks[cid][0]]['title'][:50]}")
                 continue
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
@@ -807,24 +810,31 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     print(f"  wrote {done} new briefs" + (f" ({extra_note})" if extra_note else ""))
     if off_topic_n:
         print(f"  {off_topic_n} briefs told a different point than the outlets' headlines; written again next run")
-
-
-BN_WORD_RE = re.compile(r"[\u0980-\u09FFA-Za-z0-9]+")
+        for eg in off_topic_eg:
+            print(f"    e.g. {eg}")
 
 
 def headline_words(text):
-    """Word stems of a headline: words of 4+ letters, cut to their first 5 letters (so অর্থমন্ত্রী and
-    অর্থমন্ত্রীর count as the same word)."""
-    return {w[:5] for w in BN_WORD_RE.findall(text or "") if len(w) >= 4}
+    """Words of a headline (same cleaning as story grouping: joiners removed, common small words dropped)."""
+    return [w for w in textsim.tokens(text) if len(w) >= 3 and not w.isdigit()]
+
+
+def same_word(a, b):
+    """Two Bangla words are the same word when they share their first 4 letters (ঢাকা / ঢাকায় / ঢাকার,
+    নিহত / নিহতের); 3-letter words must match exactly."""
+    n = min(4, len(a), len(b))
+    return a[:n] == b[:n] and (n == 4 or a == b)
 
 
 def off_topic(headline, outlet_titles):
     """True when the AI's headline shares not one word with ANY of the outlets' headlines: then the brief tells a
-    different story (e.g. a side detail from the end of the article) instead of the news itself."""
+    different story (e.g. a side detail from the end of the article) instead of the news itself.
+    Never true when an outlet headline is missing or not in Bangla (nothing to compare with)."""
     mine = headline_words(headline)
-    if not mine:
+    titles = [t for t in outlet_titles if t]
+    if not mine or not titles or not all(has_bangla(t) for t in titles):
         return False
-    return not any(mine & headline_words(t) for t in outlet_titles if t)
+    return not any(same_word(a, b) for t in titles for b in headline_words(t) for a in mine)
 
 
 def clean_summary(s):
