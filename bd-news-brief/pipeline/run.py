@@ -597,6 +597,10 @@ Each STORY has excerpts from one to three news portals reporting the same event.
   different figures, mention that or attribute the figure to its source. Neutral tone: no opinion, no clickbait,
   no emojis, no exclamation marks. Do not copy sentences from the excerpts. End sentences with "।".
   If the excerpts are thin, write fewer sentences rather than guessing.
+- Main point: the headline and the first sentence must tell the SAME main news as the outlets' own headlines. Do not
+  replace it with a side detail from further down an article (figures, background); side details may follow in
+  later sentences. A statement by a minister, official, politician or anyone else is news: report it as said by
+  them, in neutral words (e.g. "অর্থমন্ত্রী বলেছেন, ..."). Reporting who said what is not giving an opinion.
 - Dates: today is {today} (Bangladesh time). Each outlet shows when it was published; words like আজ, গতকাল,
   আগামীকাল or "this morning" in an excerpt count from that outlet's publish date, not from today. Readers see the
   brief for a day or more, so never write আজ, গতকাল, আগামীকাল, পরশু or similar in the headline or summary: name the
@@ -658,7 +662,10 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             return False  # old news: only the big stories are still worth a new brief
         # rewrite: briefs in an old style, and important briefs the emergency backup wrote while Gemini was out
         old = c.get("brief") and (brief_outdated(c["brief"]) or (
-            c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE))
+            c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE) or (
+            # a brief already shown whose headline matches no outlet headline: written again, once
+            not c.get("off_topic_once")
+            and off_topic(c["brief"].get("headline", ""), [arts[u]["title"] for u in c["articles"]])))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
             return False
         cov = coverage(state, c)
@@ -710,7 +717,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
-    done = 0
+    done = off_topic_n = 0
     by_helper = {}
     pos, announced = 0, False
     while pos < len(todo):
@@ -777,6 +784,10 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 continue
             if not has_bangla(headline):
                 headline = titles_of(state, c, 1)[0]
+            if off_topic(headline, [arts[u]["title"] for u in picks[cid]]) and not c.get("off_topic_once"):
+                c["off_topic_once"] = True  # written again next run; a second such brief is kept
+                off_topic_n += 1
+                continue
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
             c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
@@ -794,6 +805,26 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
     extra_note = ", ".join(f"{n} by {name}" for name, n in by_helper.items())
     print(f"  wrote {done} new briefs" + (f" ({extra_note})" if extra_note else ""))
+    if off_topic_n:
+        print(f"  {off_topic_n} briefs told a different point than the outlets' headlines; written again next run")
+
+
+BN_WORD_RE = re.compile(r"[\u0980-\u09FFA-Za-z0-9]+")
+
+
+def headline_words(text):
+    """Word stems of a headline: words of 4+ letters, cut to their first 5 letters (so অর্থমন্ত্রী and
+    অর্থমন্ত্রীর count as the same word)."""
+    return {w[:5] for w in BN_WORD_RE.findall(text or "") if len(w) >= 4}
+
+
+def off_topic(headline, outlet_titles):
+    """True when the AI's headline shares not one word with ANY of the outlets' headlines: then the brief tells a
+    different story (e.g. a side detail from the end of the article) instead of the news itself."""
+    mine = headline_words(headline)
+    if not mine:
+        return False
+    return not any(mine & headline_words(t) for t in outlet_titles if t)
 
 
 def clean_summary(s):
