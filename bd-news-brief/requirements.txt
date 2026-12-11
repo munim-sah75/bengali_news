@@ -1,2 +1,4 @@
 # Optional: gives cleaner article text. The pipeline still works without it.
 trafilatura>=1.12
+# Optional: compares photos between outlets to pick the one several outlets agree on. Works without it too.
+Pillow>=10
