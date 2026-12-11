@@ -180,6 +180,9 @@ def collect(sources, state, now, report):
         items = []
         for u in urls:
             items += feeds.read_feed(u)
+        for it in items:
+            it["link"] = it["url"]  # as the site writes it: shown and shared in the app (readable Bangla stays Bangla)
+            it["url"] = net.canon_url(it["url"])  # one spelling per link: the same article is never "new" twice
         # keep recent, unique, newsy items
         home_path = urllib.parse.urlsplit(src["homepage"]).path.rstrip("/")
         seen, keep = set(), []
@@ -257,6 +260,7 @@ def collect(sources, state, now, report):
                         "source": src["id"], "title": it["title"], "published": iso(it["published"]),
                         "first_seen": iso(now), "image": https(it["image"], it["url"]), "image_caption": it["image_caption"],
                         "section": feeds.section_from_url(it["url"]), "cluster": None, "dated": it["dated"],
+                        "link": it.get("link") if it.get("link") != it["url"] else None,
                         "date_checked": it.get("date_checked", False),
                     }
                     new_urls.append(it["url"])
@@ -395,6 +399,44 @@ def titles_of(state, c, n=2):
         if len(out) >= n:
             break
     return out
+
+
+def same_links(state):
+    """Rewrites every stored link in its one standard spelling (see net.canon_url) and joins duplicates that
+    were stored under two spellings. Quick, and does nothing once everything is already in standard spelling."""
+    arts, clusters = state["articles"], state["clusters"]
+    renamed = {}
+    for u in list(arts):
+        cu = net.canon_url(u)
+        if cu != u:
+            renamed[u] = cu
+    if not renamed:
+        return
+    merged = 0
+    for old, new in renamed.items():
+        a = arts.pop(old)
+        a.setdefault("link", old)  # keep showing the link the way the site wrote it
+        if new in arts:  # the same article stored twice: keep the earlier copy
+            merged += 1
+            keep = arts[new] if arts[new]["published"] <= a["published"] else a
+            other = a if keep is arts[new] else arts[new]
+            arts[new] = keep
+        else:
+            arts[new] = a
+        for c in clusters.values():
+            c["articles"] = [renamed.get(x, x) for x in c["articles"]]
+            if c.get("agreed_photo") in renamed:
+                c["agreed_photo"] = renamed[c["agreed_photo"]]
+    for cid, c in clusters.items():  # each link once, and only in the story it belongs to
+        c["articles"] = list(dict.fromkeys(x for x in c["articles"] if x in arts and arts[x].get("cluster") == cid))
+    for cid in [cid for cid, c in clusters.items() if not c["articles"]]:
+        del clusters[cid]
+    seen = state.get("seen", {})
+    for u in list(seen):
+        cu = net.canon_url(u)
+        if cu != u:
+            seen[cu] = min(seen.pop(u), seen.get(cu, "9999"))
+    print(f"  links in standard spelling: {len(renamed)} rewritten, {merged} duplicates joined")
 
 
 def main_section(state, c):
@@ -1162,7 +1204,8 @@ def build_output(state, sources_by_id, now):
             if s in seen:
                 continue
             seen.add(s)
-            srcs.append({"name": sources_by_id.get(s, {}).get("name", s), "url": u, "title": arts[u]["title"]})
+            srcs.append({"name": sources_by_id.get(s, {}).get("name", s), "url": arts[u].get("link") or u,
+                         "title": arts[u]["title"]})
         age_h = (now - times[0]).total_seconds() / 3600
         cov = len(seen)
         score = round((c.get("importance") or 1) * 10 + min(cov, 8) * 4 - age_h * 1.5, 1)
@@ -1281,6 +1324,7 @@ def main():
 
     print("1) Collecting")
     prune(state, now)
+    same_links(state)
     new_urls = collect(sources, state, now, report)
     recheck_undated(state, now)
     new_urls = [u for u in new_urls if u in state["articles"]]

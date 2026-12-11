@@ -6,8 +6,10 @@ import gzip
 import http.client
 import json
 import os
+import re
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import urllib.robotparser
@@ -51,6 +53,41 @@ def ascii_url(url):
     safe = "/:@!$&'()*+,;=%~-._"
     return urllib.parse.urlunsplit((p.scheme, host, urllib.parse.quote(p.path, safe=safe),
                                     urllib.parse.quote(p.query, safe=safe + "?"), ""))
+
+
+_NON_ASCII_ESC = re.compile(r"(?:%[89A-Fa-f][0-9A-Fa-f])+")
+_ESC = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def canon_url(url):
+    """One standard spelling of a link, so the same article is recognised however a site writes its link:
+    Bangla letters written as letters or as %E0%A6%9A… codes, upper- or lower-case codes. Every Bangla letter is
+    written as codes (works in every browser and app); everything else in the link is left as it is."""
+    url = (url or "").strip()
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    if not p.scheme or not p.netloc:
+        return url
+
+    def decoded(part):  # %E0%A6%9A… -> চ (only codes for non-English letters; %2F etc. stay codes)
+        def one(m):
+            try:
+                return urllib.parse.unquote(m.group(0), errors="strict")
+            except UnicodeDecodeError:
+                return m.group(0)
+        return unicodedata.normalize("NFC", _NON_ASCII_ESC.sub(one, part))
+
+    safe = "/:@!$&'()*+,;=%~-._"
+    path = urllib.parse.quote(decoded(p.path), safe=safe)
+    query = urllib.parse.quote(decoded(p.query), safe=safe + "?")
+    path, query = (_ESC.sub(lambda m: m.group(0).upper(), x) for x in (path, query))
+    try:
+        host = p.netloc.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        host = p.netloc.lower()
+    return urllib.parse.urlunsplit((p.scheme.lower(), host, path, query, ""))
 
 
 def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
