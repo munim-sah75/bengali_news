@@ -307,11 +307,15 @@ def check_dates(items, state, now, cutoff, limit=30):
     return out
 
 
-def recheck_undated(state, now, limit=40):
+def recheck_undated(state, now, limit=60):
     """Stories already collected without a date (before dates were checked): read their pages once; drop the ones
-    that turn out to be old, and homepage links whose page shows no date at all."""
-    arts = state["articles"]
-    todo = [u for u, a in arts.items() if not a.get("dated", True) and not a.get("date_checked")][:limit]
+    that turn out to be old, and homepage links whose page shows no date at all.
+    Articles of stories that are on show in the app (they have a brief) are checked first."""
+    arts, clusters = state["articles"], state["clusters"]
+    todo = [u for u, a in arts.items() if not a.get("dated", True) and not a.get("date_checked")]
+    todo.sort(key=lambda u: 0 if clusters.get(arts[u].get("cluster"), {}).get("brief") else 1)
+    left = max(0, len(todo) - limit)
+    todo = todo[:limit]
     if not todo:
         return
     cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
@@ -334,7 +338,8 @@ def recheck_undated(state, now, limit=40):
             del arts[u]
             state.setdefault("seen", {})[u] = iso(now)
             dropped += 1
-    print(f"  checked the dates of {len(todo)} undated stories, removed {dropped} old ones")
+    print(f"  checked the dates of {len(todo)} undated stories, removed {dropped} old ones"
+          + (f"; {left} more to check in the next runs" if left else ""))
 
 
 # ---------------------------------------------------------------- 2. group
@@ -901,7 +906,18 @@ def fit_scores(state, c, idx):
     return out
 
 
-def pick_image(state, c, sources_by_id, fit=None):
+def shared_images(state, min_stories=3):
+    """Photo links that one outlet uses for several DIFFERENT stories. That is the site's stand-in picture (logo
+    banner, a stock photo) shown when an article has no photo of its own, not a photo of the news."""
+    seen = {}
+    for a in state["articles"].values():
+        img = a.get("image")
+        if img and a.get("cluster"):
+            seen.setdefault(img.split("?")[0], set()).add(a["cluster"])
+    return {img for img, cl in seen.items() if len(cl) >= min_stories}
+
+
+def pick_image(state, c, sources_by_id, fit=None, stand_ins=frozenset()):
     """The story's photo, and the article it comes from (listed first under বিস্তারিত). The earliest report with a
     working photo is used, but only from an article whose headline clearly agrees with the rest of the story, so
     a wrongly grouped article never gives the story its photo."""
@@ -914,6 +930,8 @@ def pick_image(state, c, sources_by_id, fit=None):
         ordered = strong + [u for u in ordered if u not in strong and fit.get(u, 0) >= best * 0.3]
     for u in ordered:
         img = https(arts[u].get("image", "")) if usable_image(arts[u]) else ""
+        if img and img.split("?")[0] in stand_ins:
+            continue
         if img:
             src = sources_by_id.get(arts[u]["source"], {})
             return u, {"url": img, "credit": f"ছবি: {src.get('name', arts[u]['source'])}",
@@ -924,10 +942,14 @@ def pick_image(state, c, sources_by_id, fit=None):
 def build_output(state, sources_by_id, now):
     arts, stories = state["articles"], []
     idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {https(u).split("?")[0] for u in raw}
+    if raw:
+        print(f"  {len(raw)} site stand-in pictures (one picture used for 3+ different stories) not used as news photos")
     for cid, c in state["clusters"].items():
         if not c.get("brief"):
             continue
-        primary, image = pick_image(state, c, sources_by_id, fit_scores(state, c, idx))
+        primary, image = pick_image(state, c, sources_by_id, fit_scores(state, c, idx), stand_ins)
         dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
         times = sorted(parse_iso(arts[u]["published"]) for u in dated)
         last = max(parse_iso(arts[u]["published"]) for u in c["articles"])
