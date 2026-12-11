@@ -308,11 +308,12 @@ def check_dates(items, state, now, cutoff, limit=30):
     return out
 
 
-def recheck_undated(state, now, limit=60):
+def recheck_undated(state, now, limit=None):
     """Stories already collected without a date (before dates were checked): read their pages once; drop the ones
     that turn out to be old, and homepage links whose page shows no date at all.
     Only articles of stories on show in the app (they have a brief): the rest are checked before a brief is written
     for them, and leave the data after 36 hours anyway."""
+    limit = limit or config.DATE_RECHECK_PER_RUN
     arts, clusters = state["articles"], state["clusters"]
     todo = [u for u, a in arts.items() if not a.get("dated", True) and not a.get("date_checked")
             and clusters.get(a.get("cluster"), {}).get("brief")]
@@ -881,10 +882,11 @@ def photo_core(url):
     return SIZE_SUFFIX_RE.sub("", name)
 
 
-def confirm_photos(state, sources_by_id, limit=40):
+def confirm_photos(state, sources_by_id, limit=None):
     """Double-check the one photo chosen for each story against the article's own page. The news list (feed or
     sitemap) can pair an article with the wrong photo; the page shows what the outlet really used. If the list's
     photo is nowhere on the page, the page's own main photo is used instead. Each article page is read once."""
+    limit = limit or config.PHOTO_CONFIRM_PER_RUN
     arts, clusters = state["articles"], state["clusters"]
     idx = textsim.Index([a["title"] for a in arts.values()])
     raw = shared_images(state)
@@ -965,10 +967,11 @@ def photo_distance(a, b):
 SAME_PHOTO_BITS = 10  # fingerprints this close (out of 64) are the same photo
 
 
-def agree_photos(state, sources_by_id, limit=15, per_story=6):
+def agree_photos(state, sources_by_id, limit=None, per_story=6):
     """For stories covered by 3+ outlets with photos: download their photos and prefer the one that SEVERAL outlets
     use (usually the news agency's photo of the event). An outlet's own unrelated illustration (a file photo) is
     used by nobody else, so it loses. If no two outlets share a photo, nothing changes. No AI is used."""
+    limit = limit or config.PHOTO_COMPARE_PER_RUN
     arts, clusters = state["articles"], state["clusters"]
     idx = textsim.Index([a["title"] for a in arts.values()])
     raw = shared_images(state)

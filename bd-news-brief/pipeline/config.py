@@ -108,15 +108,24 @@ GEMMA_TIMEOUT_S = _int("GEMMA_TIMEOUT_S", 120)
 # A Gemini model that fails this many times in one run (even if it answers in between) is set aside for the rest
 # of that run, and the next Gemini model takes over. (Added 10 Dec 2026; set to 99 to undo.)
 GEMINI_FAILS_PER_MODEL = _int("GEMINI_FAILS_PER_MODEL", 5)
-# A run stops starting new AI requests after this many minutes (stories wait for the next run), so an outage
-# cannot make one run take a quarter of an hour.
+# A run stops starting new AI requests after this many minutes of AI work (stories wait for the next run), so an
+# outage cannot make one run take a quarter of an hour. Counted from the start of the AI step (since 11 Dec 2026;
+# before that from the start of the run, so slow collecting ate into the AI's time).
 AI_TIME_LIMIT_MIN = _int("AI_TIME_LIMIT_MIN", 10)
 # A backup that failed (busy, down, timed out) is skipped for this many minutes in the next runs.
 HELPER_REST_MIN = _int("HELPER_REST_MIN", 50)
 # Slow backups (OVHcloud, Z.ai: often over a minute per answer in an outage) are only started in the first this
-# many minutes of a run. (Added 10 Dec 2026 with the new order Gemma -> Groq -> OVHcloud/Z.ai -> OpenRouter;
+# many minutes of the AI work. (Added 10 Dec 2026 with the new order Gemma -> Groq -> OVHcloud/Z.ai -> OpenRouter;
 # set to 10 to undo this part.)
 SLOW_BACKUP_START_MIN = _int("SLOW_BACKUP_START_MIN", 6)
+
+# Extra article pages read from the news sites each run, on top of their feeds. Lowered on 11 Dec 2026 because many
+# sites started closing connections the afternoon these checks began (maybe our extra visits, maybe the network).
+# If the sites keep failing at these lower numbers, the cause is the network: set them back to 60 and 40.
+DATE_RECHECK_PER_RUN = _int("DATE_RECHECK_PER_RUN", 40)    # undated stories on show: is the article really new?
+PHOTO_CONFIRM_PER_RUN = _int("PHOTO_CONFIRM_PER_RUN", 20)  # chosen story photo: is it on the article's own page?
+# Stories whose photos are compared across outlets each run (photos mostly come from separate image servers).
+PHOTO_COMPARE_PER_RUN = _int("PHOTO_COMPARE_PER_RUN", 15)
 
 
 def model_daily_limit(model):
