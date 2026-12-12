@@ -449,9 +449,13 @@
     {
       "id": "ekhontv",
       "name": "এখন টিভি",
-      "homepage": "https://www.ekhon.tv",
-      "feeds": [],
-      "enabled": true
+      "homepage": "https://ekhon.tv",
+      "feeds": [
+        "https://ekhon.tv/sitemap-articles.xml",
+        "homepage:https://ekhon.tv/"
+      ],
+      "enabled": true,
+      "note": "12 Dec 2026: Ekhon TV's new website has no news-sitemap.xml any more (it shows the homepage instead). Now read from sitemap-articles.xml (listed in its robots.txt) plus the links on its homepage as a backup; homepage links must pass the date check. Ekhon TV asks for 10 s between visits (Crawl-delay), which the pipeline respects. To undo: set feeds back to []."
     },
     {
       "id": "starnews",
@@ -461,7 +465,7 @@
         "https://starnews.com.bd/news-sitemap.xml"
       ],
       "enabled": true,
-      "note": "Locked 12 Dec 2026 to the small news sitemap; posts-sitemap.xml is huge and kept timing out, which made the whole site look down. To undo: set feeds back to []."
+      "note": "Locked 12 Dec 2026 to the news sitemap; posts-sitemap.xml, which the site still lists, gives 404 and kept timing out, so the whole site looked down. To undo: set feeds back to []."
     },
     {
       "id": "channelone",
