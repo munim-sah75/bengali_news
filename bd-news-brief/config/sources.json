@@ -1,80 +1,546 @@
 {
   "_note": "Bangla news portals to read. 'feeds' is optional: leave it empty and the pipeline finds the RSS feed or Google News sitemap itself (via robots.txt and the homepage), or falls back to the homepage's article links. A portal that does not answer is never removed: it is checked again after 6 hours, then daily, then every 3 days (every 2 hours if it worked in the last 3 days), and returns to every run as soon as it works (see source_health in report.json). Set 'enabled' to false to switch a source off by hand.",
   "sources": [
-    {"id": "prothomalo", "name": "প্রথম আলো", "homepage": "https://www.prothomalo.com", "feeds": [], "enabled": true},
-    {"id": "jugantor", "name": "যুগান্তর", "homepage": "https://www.jugantor.com", "feeds": [], "enabled": true},
-    {"id": "bdnews24", "name": "বিডিনিউজ২৪", "homepage": "https://bangla.bdnews24.com", "feeds": [], "enabled": true},
-    {"id": "kalerkantho", "name": "কালের কণ্ঠ", "homepage": "https://www.kalerkantho.com", "feeds": [], "enabled": true},
-    {"id": "samakal", "name": "সমকাল", "homepage": "https://samakal.com", "feeds": [], "enabled": true},
-    {"id": "ittefaq", "name": "ইত্তেফাক", "homepage": "https://www.ittefaq.com.bd", "feeds": [], "enabled": true},
-    {"id": "banglatribune", "name": "বাংলা ট্রিবিউন", "homepage": "https://www.banglatribune.com", "feeds": [], "enabled": true},
-    {"id": "jagonews24", "name": "জাগো নিউজ", "homepage": "https://www.jagonews24.com", "feeds": ["https://www.jagonews24.com/rss/rss.xml"], "enabled": true},
-    {"id": "dhakapost", "name": "ঢাকা পোস্ট", "homepage": "https://www.dhakapost.com", "feeds": [], "enabled": true},
-    {"id": "bdpratidin", "name": "বাংলাদেশ প্রতিদিন", "homepage": "https://www.bd-pratidin.com", "feeds": [], "enabled": true},
-    {"id": "kalbela", "name": "কালবেলা", "homepage": "https://www.kalbela.com", "feeds": [], "enabled": true},
-    {"id": "ajkerpatrika", "name": "আজকের পত্রিকা", "homepage": "https://www.ajkerpatrika.com", "feeds": [], "enabled": true},
-    {"id": "banglanews24", "name": "বাংলানিউজ২৪", "homepage": "https://www.banglanews24.com", "feeds": [], "enabled": true},
-    {"id": "somoynews", "name": "সময় নিউজ", "homepage": "https://somoynews.tv", "feeds": [], "enabled": true},
-    {"id": "bbcbangla", "name": "বিবিসি বাংলা", "homepage": "https://www.bbc.com/bengali", "feeds": ["https://feeds.bbci.co.uk/bengali/rss.xml"], "enabled": true},
-    {"id": "nayadiganta", "name": "নয়া দিগন্ত", "homepage": "https://dailynayadiganta.com", "feeds": [], "enabled": true},
-    {"id": "mzamin", "name": "মানবজমিন", "homepage": "https://mzamin.com", "feeds": [], "enabled": true},
-    {"id": "amardesh", "name": "আমার দেশ", "homepage": "https://www.dailyamardesh.com", "feeds": [], "enabled": true},
-    {"id": "deshrupantor", "name": "দেশ রূপান্তর", "homepage": "https://www.deshrupantor.com", "feeds": [], "enabled": true},
-    {"id": "bonikbarta", "name": "বণিক বার্তা", "homepage": "https://bonikbarta.com", "feeds": [], "enabled": true},
-    {"id": "tbsbangla", "name": "টিবিএস বাংলা", "homepage": "https://www.tbsnews.net/bangla", "feeds": [], "enabled": true},
-    {"id": "risingbd", "name": "রাইজিংবিডি", "homepage": "https://www.risingbd.com", "feeds": ["https://www.risingbd.com/rss/rss.xml"], "enabled": true},
-    {"id": "sarabangla", "name": "সারাবাংলা", "homepage": "https://sarabangla.net", "feeds": [], "enabled": true},
-    {"id": "barta24", "name": "বার্তা২৪", "homepage": "https://barta24.com", "feeds": [], "enabled": true},
-    {"id": "bss", "name": "বাসস", "homepage": "https://www.bssnews.net/bangla", "feeds": [], "enabled": true},
-    {"id": "channel24", "name": "চ্যানেল ২৪", "homepage": "https://www.channel24bd.tv", "feeds": [], "enabled": true},
-    {"id": "jamunatv", "name": "যমুনা টিভি", "homepage": "https://jamuna.tv", "feeds": [], "enabled": true},
-    {"id": "ekattor", "name": "একাত্তর", "homepage": "https://ekattor.tv", "feeds": [], "enabled": true},
-    {"id": "dwbangla", "name": "ডয়চে ভেলে বাংলা", "homepage": "https://www.dw.com/bn", "feeds": ["https://rss.dw.com/rdf/rss-bn-all", "https://rss.dw.com/xml/rss-bn-all"], "enabled": true},
-    {"id": "inqilab", "name": "দৈনিক ইনকিলাব", "homepage": "https://dailyinqilab.com", "feeds": [], "enabled": true},
-    {"id": "janakantha", "name": "জনকণ্ঠ", "homepage": "https://www.dailyjanakantha.com", "feeds": [], "enabled": true},
-    {"id": "bhorerkagoj", "name": "ভোরের কাগজ", "homepage": "https://www.bhorerkagoj.com", "feeds": [], "enabled": true},
-    {"id": "dailystarbangla", "name": "ডেইলি স্টার বাংলা", "homepage": "https://bangla.thedailystar.net", "feeds": [], "enabled": true},
-    {"id": "alokitobd", "name": "আলোকিত বাংলাদেশ", "homepage": "https://www.alokitobangladesh.com", "feeds": [], "enabled": true},
-    {"id": "protidinersangbad", "name": "প্রতিদিনের সংবাদ", "homepage": "https://www.protidinersangbad.com", "feeds": [], "enabled": true},
-    {"id": "sangbad", "name": "সংবাদ", "homepage": "https://sangbad.net.bd", "feeds": [], "enabled": true},
-    {"id": "channeli", "name": "চ্যানেল আই", "homepage": "https://www.channelionline.com", "feeds": [], "enabled": true},
-    {"id": "ntv", "name": "এনটিভি", "homepage": "https://www.ntvbd.com", "feeds": [], "enabled": true},
-    {"id": "rtv", "name": "আরটিভি", "homepage": "https://rtvonline.com", "feeds": [], "enabled": true},
-    {"id": "independenttv", "name": "ইনডিপেনডেন্ট টিভি", "homepage": "https://www.independent24.com", "feeds": [], "enabled": true},
-    {"id": "dbcnews", "name": "ডিবিসি নিউজ", "homepage": "https://dbcnews.tv", "feeds": [], "enabled": true},
-    {"id": "news24", "name": "নিউজ২৪", "homepage": "https://www.news24bd.tv", "feeds": [], "enabled": true},
-    {"id": "atnnews", "name": "এটিএন নিউজ", "homepage": "https://www.atnnewstv.com", "feeds": [], "enabled": true},
-    {"id": "ekusheytv", "name": "একুশে টেলিভিশন", "homepage": "https://www.ekushey-tv.com", "feeds": [], "enabled": true},
-    {"id": "deshtv", "name": "দেশ টিভি", "homepage": "https://www.desh.tv", "feeds": [], "enabled": true},
-    {"id": "banglavision", "name": "বাংলাভিশন", "homepage": "https://www.bvnews24.com", "feeds": [], "enabled": true},
-    {"id": "maasranga", "name": "মাছরাঙা টেলিভিশন", "homepage": "https://maasranga.tv", "feeds": ["https://maasranga.tv/feed/"], "enabled": true},
-    {"id": "dhakatribunebn", "name": "ঢাকা ট্রিবিউন বাংলা", "homepage": "https://bangla.dhakatribune.com", "feeds": [], "enabled": true},
-    {"id": "dailybangladesh", "name": "ডেইলি বাংলাদেশ", "homepage": "https://www.daily-bangladesh.com", "feeds": [], "enabled": true},
-    {"id": "bd24live", "name": "বিডি২৪লাইভ", "homepage": "https://www.bd24live.com", "feeds": [], "enabled": true},
-    {"id": "manobkantha", "name": "মানবকণ্ঠ", "homepage": "https://www.manobkantha.com.bd", "feeds": [], "enabled": true},
-    {"id": "shomoyeralo", "name": "সময়ের আলো", "homepage": "https://www.shomoyeralo.com", "feeds": [], "enabled": true},
-    {"id": "jaijaidin", "name": "যায়যায়দিন", "homepage": "https://jaijaidin.news", "feeds": [], "enabled": true},
-    {"id": "amadershomoy", "name": "আমাদের সময়", "homepage": "https://www.dainikamadershomoy.com", "feeds": [], "enabled": true},
-    {"id": "dhakatimes", "name": "ঢাকা টাইমস", "homepage": "https://www.dhakatimes24.com", "feeds": [], "enabled": true},
-    {"id": "newsbangla24", "name": "নিউজবাংলা২৪", "homepage": "https://www.newsbangla24.com", "feeds": [], "enabled": true},
-    {"id": "bdjournal", "name": "বিডি জার্নাল", "homepage": "https://www.bd-journal.com", "feeds": [], "enabled": true},
-    {"id": "dhakamail", "name": "ঢাকা মেইল", "homepage": "https://dhakamail.com", "feeds": [], "enabled": true},
-    {"id": "dailysangram", "name": "দৈনিক সংগ্রাম", "homepage": "https://dailysangram.com", "feeds": [], "enabled": true},
-    {"id": "boishakhi", "name": "বৈশাখী টেলিভিশন", "homepage": "https://www.boishakhionline.com", "feeds": [], "enabled": true},
-    {"id": "gtv", "name": "গাজী টিভি", "homepage": "https://www.gtvbd.com", "feeds": [], "enabled": true},
-    {"id": "mytv", "name": "মাইটিভি", "homepage": "https://www.mytvbd.tv", "feeds": [], "enabled": true},
-    {"id": "ekhontv", "name": "এখন টিভি", "homepage": "https://www.ekhon.tv", "feeds": [], "enabled": true},
-    {"id": "starnews", "name": "স্টার নিউজ", "homepage": "https://starnews.com.bd", "feeds": [], "enabled": true},
-    {"id": "channelone", "name": "চ্যানেল ওয়ান", "homepage": "https://channelone.news", "feeds": [], "enabled": true},
-    {"id": "dainikbangla", "name": "দৈনিক বাংলা", "homepage": "https://www.dainikbangla.com.bd", "feeds": [], "enabled": true},
-    {"id": "protidinerbd", "name": "প্রতিদিনের বাংলাদেশ", "homepage": "https://www.protidinerbangladesh.com", "feeds": [], "enabled": true},
-    {"id": "khaborerkagoj", "name": "খবরের কাগজ", "homepage": "https://www.khaborerkagoj.com", "feeds": [], "enabled": true},
-    {"id": "bdkhabor", "name": "বাংলাদেশের খবর", "homepage": "https://www.bangladesherkhabor.net", "feeds": ["homepage:https://www.bangladesherkhabor.net/"], "enabled": true},
-    {"id": "azadi", "name": "দৈনিক আজাদী", "homepage": "https://dainikazadi.net", "feeds": [], "enabled": true},
-    {"id": "purbokone", "name": "দৈনিক পূর্বকোণ", "homepage": "https://dainikpurbokone.net", "feeds": [], "enabled": true},
-    {"id": "sylheterdak", "name": "সিলেটের ডাক", "homepage": "https://sylheterdak.com.bd", "feeds": [], "enabled": true},
-    {"id": "karatoa", "name": "দৈনিক করতোয়া", "homepage": "https://www.dailykaratoa.com", "feeds": [], "enabled": true},
-    {"id": "suprobhat", "name": "সুপ্রভাত বাংলাদেশ", "homepage": "https://suprobhat.com", "feeds": [], "enabled": true},
-    {"id": "sharebiz", "name": "শেয়ার বিজ", "homepage": "https://www.sharebiz.net", "feeds": [], "enabled": true}
+    {
+      "id": "prothomalo",
+      "name": "প্রথম আলো",
+      "homepage": "https://www.prothomalo.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "jugantor",
+      "name": "যুগান্তর",
+      "homepage": "https://www.jugantor.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bdnews24",
+      "name": "বিডিনিউজ২৪",
+      "homepage": "https://bangla.bdnews24.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "kalerkantho",
+      "name": "কালের কণ্ঠ",
+      "homepage": "https://www.kalerkantho.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "samakal",
+      "name": "সমকাল",
+      "homepage": "https://samakal.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "ittefaq",
+      "name": "ইত্তেফাক",
+      "homepage": "https://www.ittefaq.com.bd",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "banglatribune",
+      "name": "বাংলা ট্রিবিউন",
+      "homepage": "https://www.banglatribune.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "jagonews24",
+      "name": "জাগো নিউজ",
+      "homepage": "https://www.jagonews24.com",
+      "feeds": [
+        "https://www.jagonews24.com/rss/rss.xml"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "dhakapost",
+      "name": "ঢাকা পোস্ট",
+      "homepage": "https://www.dhakapost.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bdpratidin",
+      "name": "বাংলাদেশ প্রতিদিন",
+      "homepage": "https://www.bd-pratidin.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "kalbela",
+      "name": "কালবেলা",
+      "homepage": "https://www.kalbela.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "ajkerpatrika",
+      "name": "আজকের পত্রিকা",
+      "homepage": "https://www.ajkerpatrika.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "banglanews24",
+      "name": "বাংলানিউজ২৪",
+      "homepage": "https://www.banglanews24.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "somoynews",
+      "name": "সময় নিউজ",
+      "homepage": "https://somoynews.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bbcbangla",
+      "name": "বিবিসি বাংলা",
+      "homepage": "https://www.bbc.com/bengali",
+      "feeds": [
+        "https://feeds.bbci.co.uk/bengali/rss.xml"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "nayadiganta",
+      "name": "নয়া দিগন্ত",
+      "homepage": "https://dailynayadiganta.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "mzamin",
+      "name": "মানবজমিন",
+      "homepage": "https://mzamin.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "amardesh",
+      "name": "আমার দেশ",
+      "homepage": "https://www.dailyamardesh.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "deshrupantor",
+      "name": "দেশ রূপান্তর",
+      "homepage": "https://www.deshrupantor.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bonikbarta",
+      "name": "বণিক বার্তা",
+      "homepage": "https://bonikbarta.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "tbsbangla",
+      "name": "টিবিএস বাংলা",
+      "homepage": "https://www.tbsnews.net/bangla",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "risingbd",
+      "name": "রাইজিংবিডি",
+      "homepage": "https://www.risingbd.com",
+      "feeds": [
+        "https://www.risingbd.com/rss/rss.xml"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "sarabangla",
+      "name": "সারাবাংলা",
+      "homepage": "https://sarabangla.net",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "barta24",
+      "name": "বার্তা২৪",
+      "homepage": "https://barta24.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bss",
+      "name": "বাসস",
+      "homepage": "https://www.bssnews.net/bangla",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "channel24",
+      "name": "চ্যানেল ২৪",
+      "homepage": "https://www.channel24bd.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "jamunatv",
+      "name": "যমুনা টিভি",
+      "homepage": "https://jamuna.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "ekattor",
+      "name": "একাত্তর",
+      "homepage": "https://ekattor.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dwbangla",
+      "name": "ডয়চে ভেলে বাংলা",
+      "homepage": "https://www.dw.com/bn",
+      "feeds": [
+        "https://rss.dw.com/rdf/rss-bn-all",
+        "https://rss.dw.com/xml/rss-bn-all"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "inqilab",
+      "name": "দৈনিক ইনকিলাব",
+      "homepage": "https://dailyinqilab.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "janakantha",
+      "name": "জনকণ্ঠ",
+      "homepage": "https://www.dailyjanakantha.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bhorerkagoj",
+      "name": "ভোরের কাগজ",
+      "homepage": "https://www.bhorerkagoj.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dailystarbangla",
+      "name": "ডেইলি স্টার বাংলা",
+      "homepage": "https://bangla.thedailystar.net",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "alokitobd",
+      "name": "আলোকিত বাংলাদেশ",
+      "homepage": "https://www.alokitobangladesh.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "protidinersangbad",
+      "name": "প্রতিদিনের সংবাদ",
+      "homepage": "https://www.protidinersangbad.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "sangbad",
+      "name": "সংবাদ",
+      "homepage": "https://sangbad.net.bd",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "channeli",
+      "name": "চ্যানেল আই",
+      "homepage": "https://www.channelionline.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "ntv",
+      "name": "এনটিভি",
+      "homepage": "https://www.ntvbd.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "rtv",
+      "name": "আরটিভি",
+      "homepage": "https://rtvonline.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "independenttv",
+      "name": "ইনডিপেনডেন্ট টিভি",
+      "homepage": "https://www.independent24.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dbcnews",
+      "name": "ডিবিসি নিউজ",
+      "homepage": "https://dbcnews.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "news24",
+      "name": "নিউজ২৪",
+      "homepage": "https://www.news24bd.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "atnnews",
+      "name": "এটিএন নিউজ",
+      "homepage": "https://www.atnnewstv.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "ekusheytv",
+      "name": "একুশে টেলিভিশন",
+      "homepage": "https://www.ekushey-tv.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "deshtv",
+      "name": "দেশ টিভি",
+      "homepage": "https://www.desh.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "banglavision",
+      "name": "বাংলাভিশন",
+      "homepage": "https://www.bvnews24.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "maasranga",
+      "name": "মাছরাঙা টেলিভিশন",
+      "homepage": "https://maasranga.tv",
+      "feeds": [
+        "https://maasranga.tv/feed/"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "dhakatribunebn",
+      "name": "ঢাকা ট্রিবিউন বাংলা",
+      "homepage": "https://bangla.dhakatribune.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dailybangladesh",
+      "name": "ডেইলি বাংলাদেশ",
+      "homepage": "https://www.daily-bangladesh.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bd24live",
+      "name": "বিডি২৪লাইভ",
+      "homepage": "https://www.bd24live.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "manobkantha",
+      "name": "মানবকণ্ঠ",
+      "homepage": "https://www.manobkantha.com.bd",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "shomoyeralo",
+      "name": "সময়ের আলো",
+      "homepage": "https://www.shomoyeralo.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "jaijaidin",
+      "name": "যায়যায়দিন",
+      "homepage": "https://jaijaidin.news",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "amadershomoy",
+      "name": "আমাদের সময়",
+      "homepage": "https://www.dainikamadershomoy.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dhakatimes",
+      "name": "ঢাকা টাইমস",
+      "homepage": "https://www.dhakatimes24.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "newsbangla24",
+      "name": "নিউজবাংলা২৪",
+      "homepage": "https://www.newsbangla24.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bdjournal",
+      "name": "বিডি জার্নাল",
+      "homepage": "https://www.bd-journal.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dhakamail",
+      "name": "ঢাকা মেইল",
+      "homepage": "https://dhakamail.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dailysangram",
+      "name": "দৈনিক সংগ্রাম",
+      "homepage": "https://dailysangram.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "boishakhi",
+      "name": "বৈশাখী টেলিভিশন",
+      "homepage": "https://www.boishakhionline.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "gtv",
+      "name": "গাজী টিভি",
+      "homepage": "https://www.gtvbd.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "mytv",
+      "name": "মাইটিভি",
+      "homepage": "https://www.mytvbd.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "ekhontv",
+      "name": "এখন টিভি",
+      "homepage": "https://www.ekhon.tv",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "starnews",
+      "name": "স্টার নিউজ",
+      "homepage": "https://starnews.com.bd",
+      "feeds": [
+        "https://starnews.com.bd/news-sitemap.xml"
+      ],
+      "enabled": true,
+      "note": "Locked 12 Dec 2026 to the small news sitemap; posts-sitemap.xml is huge and kept timing out, which made the whole site look down. To undo: set feeds back to []."
+    },
+    {
+      "id": "channelone",
+      "name": "চ্যানেল ওয়ান",
+      "homepage": "https://channelone.news",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "dainikbangla",
+      "name": "দৈনিক বাংলা",
+      "homepage": "https://www.dainikbangla.com.bd",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "protidinerbd",
+      "name": "প্রতিদিনের বাংলাদেশ",
+      "homepage": "https://www.protidinerbangladesh.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "khaborerkagoj",
+      "name": "খবরের কাগজ",
+      "homepage": "https://www.khaborerkagoj.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "bdkhabor",
+      "name": "বাংলাদেশের খবর",
+      "homepage": "https://www.bangladesherkhabor.net",
+      "feeds": [
+        "homepage:https://www.bangladesherkhabor.net/"
+      ],
+      "enabled": true
+    },
+    {
+      "id": "azadi",
+      "name": "দৈনিক আজাদী",
+      "homepage": "https://dainikazadi.net",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "purbokone",
+      "name": "দৈনিক পূর্বকোণ",
+      "homepage": "https://dainikpurbokone.net",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "sylheterdak",
+      "name": "সিলেটের ডাক",
+      "homepage": "https://sylheterdak.com.bd",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "karatoa",
+      "name": "দৈনিক করতোয়া",
+      "homepage": "https://www.dailykaratoa.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "suprobhat",
+      "name": "সুপ্রভাত বাংলাদেশ",
+      "homepage": "https://suprobhat.com",
+      "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "sharebiz",
+      "name": "শেয়ার বিজ",
+      "homepage": "https://www.sharebiz.net",
+      "feeds": [],
+      "enabled": true
+    }
   ]
 }
