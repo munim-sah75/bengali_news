@@ -890,15 +890,31 @@ def headline_words(text):
 BN_SIGNS = re.compile(r"[\u0981-\u0983\u09BC\u09BE-\u09CD\u09D7]")  # vowel signs, hasanta, chandrabindu ...
 
 
+# Common Bangla word endings (plural, case, emphasis). Removed before comparing, so নারীদের / নারীর → নারী,
+# জেলের → জেল, দিনেও → দিনে. Longest first; the word must keep at least 2 letters.
+BN_ENDINGS = ("গুলোর", "গুলো", "দের", "েরা", "ের", "রা", "কে", "তে", "য়", "র", "ও", "ই", "টি", "টা")
+
+
+def bn_stem(w):
+    for e in BN_ENDINGS:
+        if w.endswith(e) and len(w) - len(e) >= 2:
+            return w[:-len(e)]
+    return w
+
+
 def same_word(a, b):
     """Two Bangla words are the same word when their consonants start the same way, whatever vowel signs and
-    endings follow: লবণাক্ত / লবণের, ঢাকা / ঢাকায় / ঢাকার, নিহত / নিহতের. Words of 1–2 consonants must match
-    exactly (দাম = দাম)."""
-    sa, sb = BN_SIGNS.sub("", a), BN_SIGNS.sub("", b)
-    n = min(3, len(sa), len(sb))
-    if n < 3:
-        return sa == sb
-    return sa[:n] == sb[:n]
+    endings follow: লবণাক্ত / লবণের, ঢাকা / ঢাকায় / ঢাকার, নিহত / নিহতের, জেলে / জেলের, নারীদের / নারীর.
+    Words whose stem has only 1–2 consonants must match exactly (দাম = দাম, দিন = দিনেও)."""
+    # Each word is tried both as written and without its ending, because some words end in an ending-like letter
+    # of their own (সাগর, শহর, বিহার): সাগর / সাগরে still match.
+    for x in {a, bn_stem(a)}:
+        for y in {b, bn_stem(b)}:
+            sa, sb = BN_SIGNS.sub("", x), BN_SIGNS.sub("", y)
+            n = min(3, len(sa), len(sb))
+            if (sa == sb) if n < 3 else (sa[:n] == sb[:n]):
+                return True
+    return False
 
 
 def off_topic(headline, outlet_titles):
