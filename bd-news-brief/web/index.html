@@ -47,6 +47,29 @@
   .src a { color: var(--accent); text-decoration: none; font-weight: 600; }
   .src a:hover { text-decoration: underline; }
   .empty { text-align: center; color: var(--muted); padding: 60px 20px; }
+  .foot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
+  .foot small { font-size: 12px; color: var(--muted); }
+  .arch { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: none; color: var(--muted);
+          border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+  .arch:hover { border-color: var(--accent); color: var(--accent); }
+  .arch svg, .opt svg, .row svg { width: 16px; height: 16px; flex: none; }
+  .veil { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 20; display: flex; align-items: flex-end; justify-content: center; }
+  @media (min-width: 700px) { .veil { align-items: center; } }
+  .sheet { background: var(--card); width: 100%; max-width: 480px; max-height: 85vh; overflow-y: auto; border-radius: 16px 16px 0 0; padding: 14px 8px 12px; }
+  @media (min-width: 700px) { .sheet { border-radius: 16px; } }
+  .sheet .hd { display: flex; align-items: center; gap: 8px; padding: 0 10px 4px; }
+  .sheet .hd b { flex: 1; font-size: 17px; }
+  .sheet .sub { font-size: 13px; color: var(--muted); padding: 0 10px 8px; margin: 0; }
+  .icon-btn { border: none; background: none; color: var(--muted); font: inherit; font-size: 20px; cursor: pointer; padding: 2px 6px; line-height: 1; }
+  .row, .opt { display: flex; gap: 12px; align-items: flex-start; width: 100%; text-align: left; border: none; background: none; color: var(--ink);
+               font: inherit; padding: 10px 12px; border-radius: 10px; cursor: pointer; }
+  .row:hover, .opt:hover { background: var(--accent-soft); }
+  .row span, .opt span { flex: 1; min-width: 0; }
+  .row b, .opt b { display: block; font-size: 15px; font-weight: 600; }
+  .row small, .opt small { display: block; font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .row small.ok { color: var(--accent); }
+  .opt.main b { color: var(--accent); }
+  .note { font-size: 13px; color: var(--accent); padding: 6px 12px 0; margin: 0; }
 </style>
 </head>
 <body>
@@ -116,6 +139,13 @@ function render() {
       src.append(el("a", {href: x.url, target: "_blank", rel: "noopener"}, x.name + " ↗"));
     });
     body.append(src);
+    const foot = el("div", {class: "foot"});
+    const arch = el("button", {class: "arch", type: "button", "aria-label": "খবরটির স্থায়ী কপি আর্কাইভ করুন"});
+    arch.innerHTML = ICON_ARCHIVE;
+    arch.append("আর্কাইভ");
+    arch.onclick = () => openArchive(s);
+    foot.append(arch, el("small", {}, "সংক্ষেপ: সারকথা"));
+    body.append(foot);
     card.append(body);
     list.append(card);
   }
@@ -124,6 +154,83 @@ function render() {
 // Add ?ai to the page address to see which AI wrote each brief (for checking quality; visitors don't see it).
 const SHOW_AI = new URLSearchParams(location.search).has("ai");
 const AI_NAMES = {gemini: "Gemini", gemma: "Gemma", mistral: "Mistral", ovh: "OVHcloud", zai: "Z.ai GLM", openrouter: "OpenRouter", backup: "Groq"};
+
+// ---- Archive: a permanent copy of a source article on the Internet Archive (web.archive.org) ----
+// For people who cite news as references: if an outlet later edits or deletes an article, the archived copy
+// still shows what it said. The site only opens the Internet Archive's own pages; nothing is sent to us.
+const ICON_ARCHIVE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/></svg>';
+const ICON_HISTORY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8v4l2 2"/><path d="M3.05 11a9 9 0 1 1 .5 4M3 4v5h5"/></svg>';
+const ICON_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
+const ICON_NEWS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 6h3a1 1 0 0 1 1 1v11a2 2 0 0 1-4 0V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v12a3 3 0 0 0 3 3h11M8 8h4M8 12h4M8 16h4"/></svg>';
+const asciiUrl = u => u.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));  // Bangla letters in links as codes
+const ARCH_KEY = "sarkotha.archived";
+function archivedOn(url) {  // when this browser last sent the article to the archive (remembered on this device only)
+  try { return (JSON.parse(localStorage.getItem(ARCH_KEY) || "{}"))[url] || null; } catch (e) { return null; }
+}
+function rememberArchived(url) {
+  try {
+    const all = JSON.parse(localStorage.getItem(ARCH_KEY) || "{}");
+    all[url] = new Date().toISOString();
+    localStorage.setItem(ARCH_KEY, JSON.stringify(all));
+  } catch (e) {}
+}
+function openArchive(s) {
+  const veil = el("div", {class: "veil", role: "dialog", "aria-modal": "true"});
+  const sheet = el("div", {class: "sheet"});
+  veil.append(sheet);
+  const close = () => { veil.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = e => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  veil.onclick = e => { if (e.target === veil) close(); };
+  const header = (title, back) => {
+    const hd = el("div", {class: "hd"});
+    if (back) { const b = el("button", {class: "icon-btn", type: "button", "aria-label": "পেছনে"}, "←"); b.onclick = back; hd.append(b); }
+    const x = el("button", {class: "icon-btn", type: "button", "aria-label": "বন্ধ করুন"}, "×");
+    x.onclick = close;
+    hd.append(el("b", {}, title), x);
+    return hd;
+  };
+  const item = (cls, icon, title, sub, subCls) => {
+    const b = el("button", {class: cls, type: "button"});
+    b.innerHTML = icon;
+    const t = el("span");
+    t.append(el("b", {}, title));
+    if (sub) t.append(el("small", subCls ? {class: subCls} : {}, sub));
+    b.append(t);
+    return b;
+  };
+  function showList() {
+    sheet.replaceChildren(header("কোন খবরটা আর্কাইভ করবেন?"),
+      el("p", {class: "sub"}, "Internet Archive-এ খবরের স্থায়ী কপি"));
+    for (const x of s.sources) {
+      const when = archivedOn(x.url);
+      const row = when ? item("row", ICON_NEWS, x.name, "এই ব্রাউজার থেকে আর্কাইভে পাঠানো হয়েছে ✓", "ok")
+                       : item("row", ICON_NEWS, x.name, x.title || "");
+      row.onclick = () => showOptions(x, true);
+      sheet.append(row);
+    }
+  }
+  function showOptions(x, fromList) {
+    const url = x.url;
+    const note = el("p", {class: "note"});
+    const save = item("opt main", ICON_ARCHIVE, "এখনই স্থায়ী কপি সেভ করুন", "পরে খবর বদলালেও এই কপি থাকবে");
+    save.onclick = () => {
+      window.open("https://web.archive.org/save/" + asciiUrl(url), "_blank", "noopener");
+      rememberArchived(url);
+      note.textContent = "নতুন ট্যাবে Internet Archive খুলেছে। সেভ শেষ হলে সেখানে ঠিকানার ঘরে স্থায়ী লিংক পাবেন।";
+    };
+    const past = item("opt", ICON_HISTORY, "আগে সেভ করা কপি দেখুন", "খবর বদলানোর আগের রূপ দেখতে কাজে লাগে");
+    past.onclick = () => window.open("https://web.archive.org/web/*/" + asciiUrl(url), "_blank", "noopener");
+    const copy = item("opt", ICON_COPY, "মূল লিংক কপি করুন");
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(url); note.textContent = "লিংক কপি হয়েছে।"; }
+      catch (e) { window.prompt("লিংকটি কপি করুন:", url); }
+    };
+    sheet.replaceChildren(header(x.name, fromList && s.sources.length > 1 ? showList : null), save, past, copy, note);
+  }
+  if (s.sources.length === 1) showOptions(s.sources[0], false); else showList();
+  document.body.append(veil);
+}
 
 function tabs() {
   const nav = document.getElementById("tabs");
