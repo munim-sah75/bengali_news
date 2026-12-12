@@ -109,7 +109,7 @@ def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
     with _guard:
         lock = _locks.setdefault(host, threading.Lock())
     with lock:
-        wait = MIN_INTERVAL - (time.time() - _last.get(host, 0))
+        wait = gap(host) - (time.time() - _last.get(host, 0))
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
@@ -152,7 +152,7 @@ def image_bytes(url, max_bytes=4_000_000):
     with _guard:
         lock = _locks.setdefault(host, threading.Lock())
     with lock:
-        wait = MIN_INTERVAL - (time.time() - _last.get(host, 0))
+        wait = gap(host) - (time.time() - _last.get(host, 0))
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
@@ -181,7 +181,7 @@ def image_ok(url):
     with _guard:
         lock = _locks.setdefault(host, threading.Lock())
     with lock:
-        wait = MIN_INTERVAL - (time.time() - _last.get(host, 0))
+        wait = gap(host) - (time.time() - _last.get(host, 0))
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
@@ -203,6 +203,21 @@ def image_ok(url):
 
 def get(url, **kw):
     return fetch(url, **kw)[1]
+
+
+CRAWL_DELAY_CAP = 10.0  # seconds; a site asking for more still gets 10 s between our visits
+
+
+def gap(host):
+    """Seconds to wait between two visits to one site: our usual 0.8 s, or the site's own "Crawl-delay" from its
+    robots.txt when it asks for more (e.g. Ekhon TV asks for 10 s), up to 10 s."""
+    with _guard:
+        rp = _robots.get(f"https://{host}") or _robots.get(f"http://{host}")
+    try:
+        asked = float(rp.crawl_delay(config.ROBOTS_AGENT) or 0) if rp else 0.0
+    except (TypeError, ValueError):
+        asked = 0.0
+    return max(MIN_INTERVAL, min(asked, CRAWL_DELAY_CAP))
 
 
 def allowed(url):
