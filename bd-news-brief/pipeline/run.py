@@ -887,11 +887,18 @@ def headline_words(text):
     return [w for w in textsim.tokens(text) if len(w) >= 3 and not w.isdigit()]
 
 
+BN_SIGNS = re.compile(r"[\u0981-\u0983\u09BC\u09BE-\u09CD\u09D7]")  # vowel signs, hasanta, chandrabindu ...
+
+
 def same_word(a, b):
-    """Two Bangla words are the same word when they share their first 4 letters (ঢাকা / ঢাকায় / ঢাকার,
-    নিহত / নিহতের); 3-letter words must match exactly."""
-    n = min(4, len(a), len(b))
-    return a[:n] == b[:n] and (n == 4 or a == b)
+    """Two Bangla words are the same word when their consonants start the same way, whatever vowel signs and
+    endings follow: লবণাক্ত / লবণের, ঢাকা / ঢাকায় / ঢাকার, নিহত / নিহতের. Words of 1–2 consonants must match
+    exactly (দাম = দাম)."""
+    sa, sb = BN_SIGNS.sub("", a), BN_SIGNS.sub("", b)
+    n = min(3, len(sa), len(sb))
+    if n < 3:
+        return sa == sb
+    return sa[:n] == sb[:n]
 
 
 def off_topic(headline, outlet_titles):
