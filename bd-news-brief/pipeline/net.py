@@ -25,6 +25,7 @@ _locks = {}
 _host_fails = {}   # website -> network failures this run
 MAX_HOST_FAILS = 2  # after this many time-outs/connection failures, skip the website until the next run
 _last = {}
+_visits = {}  # visits to each site in this run
 _robots = {}
 _guard = threading.Lock()
 _fixtures = None
@@ -113,6 +114,7 @@ def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
+        _visits[host] = _visits.get(host, 0) + 1
         req = urllib.request.Request(ascii_url(url), headers={
             "User-Agent": config.USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml,application/rss+xml,*/*;q=0.8",
@@ -156,6 +158,7 @@ def image_bytes(url, max_bytes=4_000_000):
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
+        _visits[host] = _visits.get(host, 0) + 1
         req = urllib.request.Request(ascii_url(url), headers={"User-Agent": config.USER_AGENT, "Accept": "image/*"})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
@@ -185,6 +188,7 @@ def image_ok(url):
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.time()
+        _visits[host] = _visits.get(host, 0) + 1
         req = urllib.request.Request(ascii_url(url), headers={"User-Agent": config.USER_AGENT, "Accept": "image/*"})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
@@ -206,18 +210,39 @@ def get(url, **kw):
 
 
 CRAWL_DELAY_CAP = 10.0  # seconds; a site asking for more still gets 10 s between our visits
+FREE_VISITS = 4  # robots.txt + news lists: a site's first visits in a run are not spaced out
 
 
 def gap(host):
-    """Seconds to wait between two visits to one site: our usual 0.8 s, or the site's own "Crawl-delay" from its
-    robots.txt when it asks for more (e.g. Ekhon TV asks for 10 s), up to 10 s."""
+    """Seconds to wait between two visits to one site: our usual 0.8 s; after the first few visits in a run, the
+    site's own "Crawl-delay" from its robots.txt when it asks for more (many ask for 10 s), up to 10 s.
+    Crawl-delay is meant for crawlers that read page after page. Our first visits (robots.txt and one or two news
+    lists, every 30 minutes) are spaced normally; only further page reads in the same run wait the full pause.
+    (Spacing every visit made collecting take up to 6 minutes on 12 Dec 2026.)"""
     with _guard:
+        if _visits.get(host, 0) < FREE_VISITS:
+            return MIN_INTERVAL
         rp = _robots.get(f"https://{host}") or _robots.get(f"http://{host}")
     try:
         asked = float(rp.crawl_delay(config.ROBOTS_AGENT) or 0) if rp else 0.0
     except (TypeError, ValueError):
         asked = 0.0
     return max(MIN_INTERVAL, min(asked, CRAWL_DELAY_CAP))
+
+
+def crawl_delay(host):
+    """The pause a site asks for in its robots.txt (seconds, 0 if none or robots.txt not read yet)."""
+    with _guard:
+        rp = _robots.get(f"https://{host}") or _robots.get(f"http://{host}")
+    try:
+        return float(rp.crawl_delay(config.ROBOTS_AGENT) or 0) if rp else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def is_slow(url):
+    """True for a site that asks for 5 s or more between visits (robots.txt Crawl-delay)."""
+    return crawl_delay(urllib.parse.urlsplit(url).netloc) >= 5
 
 
 def allowed(url):

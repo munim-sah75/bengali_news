@@ -285,6 +285,8 @@ def check_dates(items, state, now, cutoff, limit=30):
       with no date, are checked the same way; if their page shows no date they are kept as before.
     At most `limit` pages per source per run; homepage links beyond that wait for the next run."""
     seen = state.setdefault("seen", {})
+    if items and net.is_slow(items[0]["url"]):
+        limit = min(limit, 3)  # the site asks for a long pause between visits: the rest wait for later runs
     out, checked = [], 0
     for it in items:
         if it["dated"] or it["url"] in state["articles"]:
@@ -678,7 +680,31 @@ def apply_page_date(article, ex, now):
         article["dated"] = True
 
 
+def polite_subset(urls, per_slow_site=3):
+    """Pages to read now, in an order that takes turns between sites. A site that asks for a long pause between
+    visits (robots.txt Crawl-delay, e.g. 10 s) gets at most 3 page reads per batch; the rest wait for a later
+    run. Without this, one slow site would hold up all the page readers for minutes."""
+    by_site, keep, held, slow = {}, [], 0, set()
+    for u in urls:
+        site = urllib.parse.urlsplit(u).netloc
+        n = by_site.get(site, 0)
+        if net.is_slow(u):
+            slow.add(site)
+            if n >= per_slow_site:
+                held += 1
+                continue
+        by_site[site] = n + 1
+        keep.append((n, u))
+    keep.sort(key=lambda x: x[0])  # 1st page of every site, then 2nd of every site, ...
+    return [u for _, u in keep], held, slow
+
+
 def fetch_pages(urls):
+    urls, held, slow = polite_subset(urls)
+    if held:
+        print(f"  {held} article pages left for a later run (sites asking for a pause between visits: "
+              + ", ".join(sorted(slow)) + ")")
+
     def one(u):
         status, page = net.fetch(u)
         ex = extract.extract(page)
@@ -983,6 +1009,7 @@ def confirm_photos(state, sources_by_id, limit=None):
             todo.append(u)
         if len(todo) >= limit:
             break
+    todo = polite_subset(todo)[0]
     if not todo:
         return
 
