@@ -1026,7 +1026,7 @@ def verify_images(state, limit=120):
     arts, todo = state["articles"], []
     idx = textsim.Index([a["title"] for a in arts.values()])
     raw = shared_images(state)
-    stand_ins = raw | {https(u).split("?")[0] for u in raw}
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
     for c in state["clusters"].values():
         if not c.get("brief"):
             continue
@@ -1056,10 +1056,27 @@ def verify_images(state, limit=120):
 SIZE_SUFFIX_RE = re.compile(r"([-_](\d{2,4}x\d{2,4}|thumb|thumbnail|small|medium|large|scaled|og|fb))+$", re.I)
 
 
+IMG_EXT_RE = re.compile(r"\.(jpe?g|png|webp|gif|avif|bmp)$", re.I)
+
+
+def photo_key(url):
+    """One photo's address for comparing, without size/cache settings after "?" (photo.jpg?w=800 = photo.jpg).
+    When the address names no image file and the file is in the "?" part instead, the whole address is kept:
+    করতোয়া's photos are all /watermarked?source=images/...jpg, so cutting at "?" made every করতোয়া photo look
+    like one picture used for many stories (a site stand-in) and none was ever shown (found 14 Dec 2026)."""
+    base, _, query = url.partition("?")
+    if query and not IMG_EXT_RE.search(base.rstrip("/")):
+        return url
+    return base
+
+
 def photo_core(url):
     """The photo's own file name, without folder, size suffix ("-768x432") or extension: the part that stays the
     same in every copy of one photo on a site."""
-    name = urllib.parse.unquote(url.split("?")[0].rstrip("/").rsplit("/", 1)[-1])
+    base, _, query = url.partition("?")
+    if query and not IMG_EXT_RE.search(base.rstrip("/")):
+        base = query.split("=", 1)[-1]  # the file is named in the "?" part (করতোয়া: watermarked?source=images/x.jpg)
+    name = urllib.parse.unquote(base.rstrip("/").rsplit("/", 1)[-1])
     name = name.rsplit(".", 1)[0]
     return SIZE_SUFFIX_RE.sub("", name)
 
@@ -1072,7 +1089,7 @@ def confirm_photos(state, sources_by_id, limit=None):
     arts, clusters = state["articles"], state["clusters"]
     idx = textsim.Index([a["title"] for a in arts.values()])
     raw = shared_images(state)
-    stand_ins = raw | {https(u).split("?")[0] for u in raw}
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
     todo = []
     shown = sorted((c for c in clusters.values() if c.get("brief")),
                    key=lambda c: max(arts[u]["published"] for u in c["articles"]), reverse=True)
@@ -1103,7 +1120,7 @@ def confirm_photos(state, sources_by_id, limit=None):
         if photo_core(a["image"]) in page:
             continue  # the list's photo is on the article page: correct
         own = https(extract.extract(page).get("image", ""), u)
-        if own and own.split("?")[0] not in stand_ins and photo_core(own) != photo_core(a["image"]):
+        if own and photo_key(own) not in stand_ins and photo_core(own) != photo_core(a["image"]):
             a["image"] = own
             a["image_caption"] = ""
             a.pop("image_ok", None)
@@ -1158,7 +1175,7 @@ def agree_photos(state, sources_by_id, limit=None, per_story=6):
     arts, clusters = state["articles"], state["clusters"]
     idx = textsim.Index([a["title"] for a in arts.values()])
     raw = shared_images(state)
-    stand_ins = raw | {https(u).split("?")[0] for u in raw}
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
     work = []
     shown = sorted((c for c in clusters.values() if c.get("brief")),
                    key=lambda c: max(arts[u]["published"] for u in c["articles"]), reverse=True)
@@ -1246,7 +1263,7 @@ def shared_images(state, min_stories=3):
     for a in state["articles"].values():
         img = a.get("image")
         if img and a.get("cluster"):
-            seen.setdefault(img.split("?")[0], set()).add(a["cluster"])
+            seen.setdefault(photo_key(img), set()).add(a["cluster"])
     return {img for img, cl in seen.items() if len(cl) >= min_stories}
 
 
@@ -1262,7 +1279,7 @@ def photo_order(state, c, fit=None, stand_ins=frozenset()):
     out = []
     for u in ordered:
         img = https(arts[u].get("image", "")) if usable_image(arts[u]) else ""
-        if img and img.split("?")[0] not in stand_ins:
+        if img and photo_key(img) not in stand_ins:
             out.append(u)
     # a photo that several outlets use (an agency photo of the event) beats one outlet's own illustration
     agreed = c.get("agreed_photo")
@@ -1288,7 +1305,7 @@ def build_output(state, sources_by_id, now):
     arts, stories = state["articles"], []
     idx = textsim.Index([a["title"] for a in arts.values()])
     raw = shared_images(state)
-    stand_ins = raw | {https(u).split("?")[0] for u in raw}
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
     if raw:
         print(f"  {len(raw)} site stand-in pictures (one picture used for 3+ different stories) not used as news photos")
     for cid, c in state["clusters"].items():
