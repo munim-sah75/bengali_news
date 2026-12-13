@@ -26,6 +26,7 @@ _host_fails = {}   # website -> network failures this run
 MAX_HOST_FAILS = 2  # after this many time-outs/connection failures, skip the website until the next run
 _last = {}
 _visits = {}  # visits to each site in this run
+_waited = {}  # seconds spent pausing before visits to each site (its Crawl-delay or our usual gap), this run
 _robots = {}
 _guard = threading.Lock()
 _fixtures = None
@@ -113,6 +114,7 @@ def fetch(url, timeout=12, max_bytes=6_000_000, check_robots=True):
         wait = gap(host) - (time.time() - _last.get(host, 0))
         if wait > 0:
             time.sleep(wait)
+            _waited[host] = _waited.get(host, 0) + wait
         _last[host] = time.time()
         _visits[host] = _visits.get(host, 0) + 1
         req = urllib.request.Request(ascii_url(url), headers={
@@ -157,6 +159,7 @@ def image_bytes(url, max_bytes=4_000_000):
         wait = gap(host) - (time.time() - _last.get(host, 0))
         if wait > 0:
             time.sleep(wait)
+            _waited[host] = _waited.get(host, 0) + wait
         _last[host] = time.time()
         _visits[host] = _visits.get(host, 0) + 1
         req = urllib.request.Request(ascii_url(url), headers={"User-Agent": config.USER_AGENT, "Accept": "image/*"})
@@ -187,6 +190,7 @@ def image_ok(url):
         wait = gap(host) - (time.time() - _last.get(host, 0))
         if wait > 0:
             time.sleep(wait)
+            _waited[host] = _waited.get(host, 0) + wait
         _last[host] = time.time()
         _visits[host] = _visits.get(host, 0) + 1
         req = urllib.request.Request(ascii_url(url), headers={"User-Agent": config.USER_AGENT, "Accept": "image/*"})

@@ -155,6 +155,8 @@ def collect(sources, state, now, report):
     window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
     cutoff = now.timestamp() - window * 3600
 
+    looked_again, took = set(), {}  # for the "slowest sites" lines in the log
+
     def work(src):
         info = dict(state["feeds"].get(src["id"], {}))
         nxt = parse_iso(info.get("next_check"))
@@ -168,6 +170,7 @@ def collect(sources, state, now, report):
         notes = []
         if not src.get("feeds") and stale:
             urls, notes = feeds.discover(src)
+            looked_again.add(src["id"])
             if not urls and info.get("good_urls"):
                 # the site turned us away this time (often only its homepage or robots.txt): keep trying the
                 # feeds that worked before instead of forgetting them
@@ -242,11 +245,14 @@ def collect(sources, state, now, report):
 
     def safe_work(src):
         # one website misbehaving in an unexpected way must never stop the whole run
+        t0 = time.monotonic()
         try:
             return work(src)
         except Exception as e:  # noqa: BLE001
             print(f"  ! {src['id']}: unexpected problem ({type(e).__name__}: {str(e)[:120]}); skipped this run")
             return src, dict(state["feeds"].get(src["id"], {})), [], []
+        finally:
+            took[src["id"]] = time.monotonic() - t0
 
     new_urls = []
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -273,7 +279,36 @@ def collect(sources, state, now, report):
                 print(f"  {src['id']:<14} not answering lately; next check {info.get('next_check', '')[11:16]} UTC")
             else:
                 print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
+    slow_sites_report(sources, state, took, looked_again)
     return new_urls
+
+
+def slow_sites_report(sources, state, took, looked_again, n=6, min_s=20):
+    """Log lines showing which sites made collecting slow, and why: how many visits, how long we paused between
+    them (the site's Crawl-delay), and whether its news lists were looked for again (done once a day)."""
+    rows = []
+    for src in sources:
+        s = took.get(src["id"], 0)
+        if s < min_s:
+            continue
+        urls = state["feeds"].get(src["id"], {}).get("urls", [])
+        hosts = {urllib.parse.urlsplit(u.split(":", 1)[1] if u.startswith(feeds.HOMEPAGE) else u).netloc
+                 for u in [src["homepage"], *urls]}
+        hosts.discard("")
+        visits = sum(net._visits.get(h, 0) for h in hosts)
+        waited = sum(net._waited.get(h, 0) for h in hosts)
+        fails = sum(net._host_fails.get(h, 0) for h in hosts)
+        why = [f"{visits} visits", f"{waited:.0f}s pausing between them"]
+        if fails:
+            why.append(f"{fails} network errors")
+        if src["id"] in looked_again:
+            why.append("looked for its news lists again")
+        rows.append((s, src["id"], why))
+    rows.sort(reverse=True)
+    if rows:
+        print(f"  slowest sites (of {len(took)}; 8 are read at a time):")
+        for s, sid, why in rows[:n]:
+            print(f"    {sid:<14} {s:>4.0f}s  ({', '.join(why)})")
 
 
 def check_dates(items, state, now, cutoff, limit=30):
