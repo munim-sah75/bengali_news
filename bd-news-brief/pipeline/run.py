@@ -155,7 +155,7 @@ def collect(sources, state, now, report):
     window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
     cutoff = now.timestamp() - window * 3600
 
-    looked_again, took = set(), {}  # for the "slowest sites" lines in the log
+    looked_again, took, reads = set(), {}, {}  # for the "slowest sites" lines in the log
 
     def work(src):
         info = dict(state["feeds"].get(src["id"], {}))
@@ -166,7 +166,11 @@ def collect(sources, state, now, report):
         checked = parse_iso(info.get("checked_at"))
         age = (now - checked).total_seconds() if checked else 10 ** 9
         # look again daily; sites with nothing found are retried every 6 hours, failing feeds after 3 empty runs
-        stale = age > 86400 or (not urls and age > 6 * 3600) or (urls and info.get("empty_runs", 0) >= 3)
+        # Searching a site for its news lists again costs 13-30 visits (1-2 minutes on slow sites), so a site whose
+        # lists work is searched again only once a week (was daily until 14 Dec 2026: up to 4 sites in one run).
+        # Lists that stop giving news are still searched again after 3 empty runs; sites with none every 6 hours.
+        stale = (age > 7 * 86400 or (not urls and age > 6 * 3600)
+                 or (urls and info.get("empty_runs", 0) >= 3))
         notes = []
         if not src.get("feeds") and stale:
             urls, notes = feeds.discover(src)
@@ -196,8 +200,12 @@ def collect(sources, state, now, report):
                 continue  # e.g. only /bengali on bbc.com
             if it["title"] and not has_bangla(it["title"]):
                 continue  # English editions
-            if it["published"] is None and it["url"] in state.get("seen", {}) and it["url"] not in state["articles"]:
-                continue  # undated homepage link we already handled earlier
+            if ((it["published"] is None or it.get("lastmod_only")) and it["url"] in state.get("seen", {})
+                    and it["url"] not in state["articles"]):
+                # Undated homepage link, or sitemap link with only a "last changed" time, already handled earlier:
+                # its page showed an old date (or it already left the app after 36 h). Not read again every run.
+                # (Before 13 Dec 2026 such links were re-read each run: বৈশাখী টিভি 15 visits for 0 new.)
+                continue
             seen.add(it["url"])
             pub = it["published"] or now
             if pub.timestamp() < cutoff or pub.timestamp() > now.timestamp() + 3600:
@@ -209,9 +217,12 @@ def collect(sources, state, now, report):
         keep = keep[:config.MAX_ITEMS_PER_SOURCE]
         # the site works if it gave anything; a homepage with only already-seen or old links still counts as working
         answered = bool(keep) or any(it.get("from_home") for it in items)
-        keep = check_dates(keep, state, now, cutoff)
+        st = reads[src["id"]] = {}
+        keep = check_dates(keep, state, now, cutoff, stats=st)
         # fill missing titles from the page (some sitemaps have no headline)
         missing = [i for i in keep if not i["title"] and i["url"] not in state["articles"]][:25]
+        if missing:
+            st["headline reads"] = len(missing)
         for it in missing:
             ex = extract.extract(net.get(it["url"]))
             it["title"], it["image"] = ex["title"], it["image"] or ex["image"]
@@ -279,11 +290,11 @@ def collect(sources, state, now, report):
                 print(f"  {src['id']:<14} not answering lately; next check {info.get('next_check', '')[11:16]} UTC")
             else:
                 print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
-    slow_sites_report(sources, state, took, looked_again)
+    slow_sites_report(sources, state, took, looked_again, reads)
     return new_urls
 
 
-def slow_sites_report(sources, state, took, looked_again, n=6, min_s=20):
+def slow_sites_report(sources, state, took, looked_again, reads=None, n=6, min_s=20):
     """Log lines showing which sites made collecting slow, and why: how many visits, how long we paused between
     them (the site's Crawl-delay), and whether its news lists were looked for again (done once a day)."""
     rows = []
@@ -298,7 +309,8 @@ def slow_sites_report(sources, state, took, looked_again, n=6, min_s=20):
         visits = sum(net._visits.get(h, 0) for h in hosts)
         waited = sum(net._waited.get(h, 0) for h in hosts)
         fails = sum(net._host_fails.get(h, 0) for h in hosts)
-        why = [f"{visits} visits", f"{waited:.0f}s pausing between them"]
+        why = [f"{visits} visits"] + [f"{k}: {v}" for k, v in (reads or {}).get(src["id"], {}).items()]
+        why.append(f"{waited:.0f}s pausing between visits, {max(0, s - waited):.0f}s waiting for the site to answer")
         if fails:
             why.append(f"{fails} network errors")
         if src["id"] in looked_again:
@@ -311,7 +323,7 @@ def slow_sites_report(sources, state, took, looked_again, n=6, min_s=20):
             print(f"    {sid:<14} {s:>4.0f}s  ({', '.join(why)})")
 
 
-def check_dates(items, state, now, cutoff, limit=30):
+def check_dates(items, state, now, cutoff, limit=30, stats=None):
     """News with no date of its own must prove it is new before it is used.
     - Links read from a homepage (sites with no feed) carry no date at all, and such pages often keep weeks-old
       stories on show. Their own page is read for the publish date: kept only if it is recent; dropped if the date
@@ -333,6 +345,8 @@ def check_dates(items, state, now, cutoff, limit=30):
                 out.append(it)
             continue
         checked += 1
+        if stats is not None:
+            stats["date checks"] = stats.get("date checks", 0) + 1
         status, page = net.fetch(it["url"])
         ex = extract.extract(page)
         d = feeds.parse_date(ex.get("published"))
@@ -1006,18 +1020,19 @@ def note_page_photo(article, ex, url):
 
 
 def verify_images(state, limit=120):
-    """Check unverified photo links of stories in the feed; dead or blocked links are dropped."""
+    """Check the photo each story will actually show (same choice as pick_image), when not checked yet; dead links
+    are dropped and the next photo is checked on the next pass. (Until 14 Dec 2026 the oldest article's photo was
+    checked, while the photo shown could be another outlet's: a dead cdn.dhakapost.com link reached the app.)"""
     arts, todo = state["articles"], []
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {https(u).split("?")[0] for u in raw}
     for c in state["clusters"].values():
         if not c.get("brief"):
             continue
-        for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
-            a = arts[u]
-            if a.get("image") and a.get("image_check") != IMAGE_CHECK:
-                todo.append(u)
-                break  # the first candidate is enough; if it fails the next one is checked next time
-            if usable_image(a):
-                break
+        with_photo, _ = photo_order(state, c, fit_scores(state, c, idx), stand_ins)
+        if with_photo and arts[with_photo[0]].get("image_check") != IMAGE_CHECK:
+            todo.append(with_photo[0])  # the photo shown now; if it fails, the next one is checked next pass
     todo = todo[:limit]
     if not todo:
         return
