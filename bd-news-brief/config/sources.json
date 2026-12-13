@@ -429,7 +429,8 @@
       "id": "boishakhi",
       "name": "বৈশাখী টেলিভিশন",
       "homepage": "https://www.boishakhionline.com",
-      "feeds": [],
+      "feeds": ["https://boishakhionline.com/sitemap/news-sitemap.xml"],
+      "note": "News sitemap only: it gives every story's headline and time. The extra index-sitemap.xml cost ~15 slow visits each run for 0 new stories (13-14 Dec 2026).",
       "enabled": true
     },
     {
