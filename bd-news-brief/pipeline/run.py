@@ -941,7 +941,11 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             if not has_bangla(headline):
                 headline = titles_of(state, c, 1)[0]
             outlet_titles = [arts[u]["title"] for u in picks[cid]]
-            if off_topic(headline, outlet_titles):
+            # the outlets' first sentences count too: a factual AI headline for a teaser-style outlet headline is fine
+            leads = [x for x in (article_lead(pages.get(u)) for u in picks[cid]) if has_bangla(x)]
+            if off_topic(headline, outlet_titles) and leads and not off_topic(headline, leads):
+                c["off_topic_try"] = 2  # checked against the articles' first sentences: fine, not sent back again
+            elif off_topic(headline, outlet_titles):
                 if not c.get("off_topic_try") and not c.get("off_topic_once"):
                     # 1st time: written again next run, and the AI is told what went wrong
                     c["off_topic_try"], c["off_topic_prev"] = 1, headline[:120]
@@ -1035,6 +1039,13 @@ def off_topic(headline, outlet_titles):
     if not mine or not titles or not all(has_bangla(t) for t in titles):
         return False
     return not any(same_word(a, b) for t in titles for b in headline_words(t) for a in mine)
+
+
+def article_lead(ex):
+    """The first sentence of an outlet's article (max 250 letters): it usually states the plain facts that an
+    emotional or teaser headline leaves out ("নানাবাড়িতে বেড়াতে গিয়ে লাশ হয়ে ফিরল তাহসিন" → "চাঁদপুরের কচুয়ায়…")."""
+    body = ((ex or {}).get("text") or (ex or {}).get("description") or "").strip()
+    return re.split(r"[।\n]", body, maxsplit=1)[0][:250] if body else ""
 
 
 TEASER_RE = re.compile(r"[?？!]|যা জানা গেল|জেনে নিন|দেখুন|ভিডিও|কী বললেন|যা বললেন|অবাক|চমক|ভাইরাল|"
