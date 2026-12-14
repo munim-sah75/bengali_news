@@ -225,7 +225,7 @@ def collect(sources, state, now, report):
             st["headline reads"] = len(missing)
         for it in missing:
             ex = extract.extract(net.get(it["url"]))
-            it["title"], it["image"] = ex["title"], it["image"] or ex["image"]
+            it["title"], it["image"] = drop_site_name(ex["title"], src), it["image"] or ex["image"]
         keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
         info["empty_runs"] = 0 if answered else info.get("empty_runs", 0) + 1
         if answered:
@@ -321,6 +321,35 @@ def slow_sites_report(sources, state, took, looked_again, reads=None, n=6, min_s
         print(f"  slowest sites (of {len(took)}; 8 are read at a time):")
         for s, sid, why in rows[:n]:
             print(f"    {sid:<14} {s:>4.0f}s  ({', '.join(why)})")
+
+
+SITE_TAIL_RE = re.compile(r"^(.*\S)\s+([|\-–—])\s+([^|]+)$")
+
+
+def drop_site_name(title, src):
+    """Headlines read from a page's own <title> often end with the site's name: "… | খবরের কাগজ". That tail is not
+    part of the headline: it showed in the app's source list and went into story grouping and the AI's input
+    (found 14 Dec 2026). Removed when the tail is the site's name or address, or a short tail after "|"."""
+    m = SITE_TAIL_RE.match(title or "")
+    if not m:
+        return title
+    head, sep, tail = m.group(1), m.group(2), m.group(3).strip()
+    host = urllib.parse.urlsplit(src.get("homepage", "")).netloc.lower().removeprefix("www.")
+    is_site = tail == src.get("name") or (host and host.split(".")[0] in tail.lower().replace(" ", ""))
+    if is_site or (sep == "|" and len(tail.split()) <= 3):
+        return head
+    return title
+
+
+def clean_stored_titles(state, sources_by_id):
+    """Headlines stored before drop_site_name existed lose the site's name too (quick; nothing to do afterwards)."""
+    n = 0
+    for a in state["articles"].values():
+        t = drop_site_name(a.get("title", ""), sources_by_id.get(a.get("source"), {}))
+        if t != a.get("title"):
+            a["title"], n = t, n + 1
+    if n:
+        print(f"  {n} stored headlines: site name at the end removed")
 
 
 def check_dates(items, state, now, cutoff, limit=30, stats=None):
@@ -780,9 +809,10 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         # rewrite: briefs in an old style, and important briefs the emergency backup wrote while Gemini was out
         old = c.get("brief") and (brief_outdated(c["brief"]) or (
             c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE) or (
-            # a brief already shown whose headline matches no outlet headline: written again, once
-            not c.get("off_topic_once")
-            and off_topic(c["brief"].get("headline", ""), [arts[u]["title"] for u in c["articles"]])))
+            # a brief already shown whose headline matches no outlet headline: written again with feedback
+            c.get("off_topic_try") == 1 or (
+                not c.get("off_topic_once") and not c.get("off_topic_try")
+                and off_topic(c["brief"].get("headline", ""), [arts[u]["title"] for u in c["articles"]]))))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
             return False
         cov = coverage(state, c)
@@ -834,8 +864,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
-    done = off_topic_n = 0
-    off_topic_eg = []
+    done = off_topic_n = fallback_n = kept_n = 0
+    off_topic_eg, fallback_eg = [], []
     by_helper = {}
     pos, announced = 0, False
     while pos < len(todo):
@@ -875,7 +905,14 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 continue  # too little to summarise honestly; try again next run
             sid = f"S{i}"
             smap[sid] = cid
-            blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n" + "\n---\n".join(parts))
+            note = ""
+            if clusters[cid].get("off_topic_try") == 1:  # second try: tell the AI what went wrong the first time
+                outlet_heads = " / ".join(f'"{arts[u]["title"]}"' for u in picks[cid][:3])
+                note = (f'NOTE: your earlier headline for this story was "{clusters[cid].get("off_topic_prev", "")}". '
+                        f"It does not match the outlets' main point. The outlets' headlines: {outlet_heads}. "
+                        "Write the headline about that main point, in plain factual words (who, what, where); "
+                        "do not copy a question or a teaser.\n")
+            blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n{note}" + "\n---\n".join(parts))
         if not blocks:
             continue
         raw = client.json(system, "\n\n".join(blocks), schema, temperature=0.3)
@@ -902,12 +939,28 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 continue
             if not has_bangla(headline):
                 headline = titles_of(state, c, 1)[0]
-            if off_topic(headline, [arts[u]["title"] for u in picks[cid]]) and not c.get("off_topic_once"):
-                c["off_topic_once"] = True  # written again next run; a second such brief is kept
-                off_topic_n += 1
-                if len(off_topic_eg) < 2:
-                    off_topic_eg.append(f"AI: {headline[:50]} | outlet: {arts[picks[cid][0]]['title'][:50]}")
-                continue
+            outlet_titles = [arts[u]["title"] for u in picks[cid]]
+            if off_topic(headline, outlet_titles):
+                if not c.get("off_topic_try") and not c.get("off_topic_once"):
+                    # 1st time: written again next run, and the AI is told what went wrong
+                    c["off_topic_try"], c["off_topic_prev"] = 1, headline[:120]
+                    off_topic_n += 1
+                    if len(off_topic_eg) < 2:
+                        off_topic_eg.append(f"AI: {headline[:50]} | outlet: {outlet_titles[0][:50]}")
+                    continue
+                if c.get("off_topic_try") == 1:
+                    # 2nd time still off: use the plainest outlet headline (never a question or teaser)
+                    plain = plain_outlet_headline(state, picks[cid], sources_by_id)
+                    if plain:
+                        headline = plain
+                        fallback_n += 1
+                        if len(fallback_eg) < 2:
+                            fallback_eg.append(plain[:60])
+                    else:
+                        kept_n += 1
+            if c.get("off_topic_try") == 1:
+                c["off_topic_try"] = 2  # done: never sent back again
+                c.pop("off_topic_prev", None)
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
             c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
@@ -929,6 +982,12 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         print(f"  {off_topic_n} briefs told a different point than the outlets' headlines; written again next run")
         for eg in off_topic_eg:
             print(f"    e.g. {eg}")
+    if fallback_n:
+        print(f"  {fallback_n} briefs still off the point on the 2nd try: the outlet's own headline is used"
+              + "".join(f"\n    e.g. {eg}" for eg in fallback_eg))
+    if kept_n:
+        print(f"  {kept_n} briefs still off the point on the 2nd try, but every outlet headline looks like a teaser:"
+              " the AI's headline is kept")
 
 
 def headline_words(text):
@@ -975,6 +1034,27 @@ def off_topic(headline, outlet_titles):
     if not mine or not titles or not all(has_bangla(t) for t in titles):
         return False
     return not any(same_word(a, b) for t in titles for b in headline_words(t) for a in mine)
+
+
+TEASER_RE = re.compile(r"[?？!]|যা জানা গেল|জেনে নিন|দেখুন|ভিডিও|কী বললেন|যা বললেন|অবাক|চমক|ভাইরাল|"
+                       r"^\s*কেন\s|কেন এত|কারণ জানলে|এবার কী")
+QUOTE_OPEN = "'\"‘“"
+
+
+def plain_outlet_headline(state, urls, sources_by_id):
+    """The outlets' headline to show when the AI twice wrote about another point: a plain, factual one (no question,
+    teaser, or headline that is only a quote), the one sharing most words with the other outlets'; None if none."""
+    arts, best, best_score = state["articles"], None, (-1,)
+    titles = {u: drop_site_name(arts[u]["title"], sources_by_id.get(arts[u]["source"], {})).strip() for u in urls}
+    for u, t in titles.items():
+        if not has_bangla(t) or len(t.split()) < 3 or TEASER_RE.search(t) or t[:1] in QUOTE_OPEN:
+            continue
+        mine = headline_words(t)
+        shared = sum(any(same_word(a, b) for a in mine for b in headline_words(o)) for v, o in titles.items() if v != u)
+        score = (shared, len(mine), len(t))  # agrees with most outlets; then the more informative headline
+        if score > best_score:
+            best, best_score = t, score
+    return best
 
 
 def clean_summary(s):
@@ -1442,6 +1522,7 @@ def main():
     print("1) Collecting")
     prune(state, now)
     same_links(state)
+    clean_stored_titles(state, sources_by_id)
     new_urls = collect(sources, state, now, report)
     recheck_undated(state, now)
     new_urls = [u for u in new_urls if u in state["articles"]]
