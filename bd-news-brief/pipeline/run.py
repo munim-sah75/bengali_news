@@ -1455,6 +1455,7 @@ def build_output(state, sources_by_id, now):
     stories.sort(key=lambda s: s["published_at"], reverse=True)  # newest first; apps can re-sort by "score"
     room = FEED_SIZE - len(top)
     kept = [s for s in stories if s["id"] in top or (s["id"] not in top and (room := room - 1) >= 0)]
+    feed_report(state, stories, kept, now)
     return {
         "version": 1,
         "generated_at": iso(now),
@@ -1462,6 +1463,24 @@ def build_output(state, sources_by_id, now):
         "count": len(kept),
         "stories": kept,
     }
+
+
+def feed_report(state, stories, kept, now):
+    """Log lines: how far back the feed reaches, and stories whose brief was written in THIS run but that did not
+    fit in the feed (the feed is ordered by when the news was first published, so a brief written now for news first
+    reported many hours ago can fall outside the 600). Added 15 Dec 2026 to find a missing story; log only."""
+    if not kept:
+        return
+    in_feed = {s["id"] for s in kept}
+    oldest = min(parse_iso(s["published_at"]) for s in kept)
+    print(f"  feed reaches back {(now - oldest).total_seconds() / 3600:.1f} h ({len(kept)} stories)")
+    fresh = iso(now)
+    cut = [s for s in stories if s["id"] not in in_feed and state["clusters"][s["id"]].get("summarized_at") == fresh]
+    if cut:
+        print(f"  {len(cut)} briefs written this run did not fit in the feed (news first reported too long ago):")
+        for s in cut[:3]:
+            age = (now - parse_iso(s["published_at"])).total_seconds() / 3600
+            print(f"    e.g. {s['headline'][:60]} (first reported {age:.0f} h ago, {s['coverage']} outlets)")
 
 
 def ai_budget(state, now):
