@@ -1038,7 +1038,7 @@ def off_topic(headline, outlet_titles):
 
 TEASER_RE = re.compile(r"[?？!]|যা জানা গেল|জেনে নিন|দেখুন|ভিডিও|কী বললেন|যা বললেন|অবাক|চমক|ভাইরাল|"
                        r"^\s*কেন\s|কেন এত|কারণ জানলে|এবার কী")
-QUOTE_OPEN = "'\"‘“"
+QUOTE_CHARS = "'\"‘’“”"
 
 
 def plain_outlet_headline(state, urls, sources_by_id):
@@ -1047,7 +1047,8 @@ def plain_outlet_headline(state, urls, sources_by_id):
     arts, best, best_score = state["articles"], None, (-1,)
     titles = {u: drop_site_name(arts[u]["title"], sources_by_id.get(arts[u]["source"], {})).strip() for u in urls}
     for u, t in titles.items():
-        if not has_bangla(t) or len(t.split()) < 3 or TEASER_RE.search(t) or t[:1] in QUOTE_OPEN:
+        # a headline with a quote in it ("…, 'এ ঘটনা যে কারও জীবনে ঘটতে পারে'") is a teaser more often than not
+        if not has_bangla(t) or len(t.split()) < 3 or TEASER_RE.search(t) or any(q in t for q in QUOTE_CHARS):
             continue
         mine = headline_words(t)
         shared = sum(any(same_word(a, b) for a in mine for b in headline_words(o)) for v, o in titles.items() if v != u)
