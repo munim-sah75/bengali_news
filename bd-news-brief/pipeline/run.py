@@ -794,6 +794,7 @@ def fetch_pages(urls):
 
 def write_briefs(state, ai, sources_by_id, now, backup=None):
     clusters, arts = state["clusters"], state["articles"]
+    redo_quoted_fallbacks(state)
 
     def first_time(c):
         dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
@@ -1056,6 +1057,20 @@ def plain_outlet_headline(state, urls, sources_by_id):
         if score > best_score:
             best, best_score = t, score
     return best
+
+
+def redo_quoted_fallbacks(state):
+    """Briefs that got an outlet headline with a quote in it as the fallback (before 14 Dec 2026, 6 PM) are written
+    once more by the AI; with the quote rule now in place the AI's own headline is kept instead."""
+    arts, n = state["articles"], 0
+    for c in state["clusters"].values():
+        h = (c.get("brief") or {}).get("headline", "")
+        if (c.get("off_topic_try") == 2 and any(q in h for q in QUOTE_CHARS)
+                and any(h == arts[u]["title"] for u in c["articles"] if u in arts)):
+            c["off_topic_try"], c["off_topic_prev"] = 1, h
+            n += 1
+    if n:
+        print(f"  {n} briefs showing a quoted outlet headline: written again by the AI")
 
 
 def clean_summary(s):
