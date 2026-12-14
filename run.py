@@ -1,0 +1,1605 @@
+"""One run of the news pipeline:
+
+  collect new articles -> group same-event headlines -> AI editor picks what matters
+  -> AI writes Bangla briefs -> write news.json (+ state.json for the next run)
+
+Usage:
+  python -m pipeline.run --out site                 # normal run (needs GEMINI_API_KEY)
+  python -m pipeline.run --discover                 # only check which sources work
+  python -m pipeline.run --out site --mock          # offline test with fake AI
+"""
+import argparse
+import hashlib
+import html
+import io
+import json
+import math
+import urllib.parse
+import os
+import re
+import shutil
+import time
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+from . import config, extract, feeds, llm, net, textsim
+
+STATE_VERSION = 1
+BRIEF_VERSION = 3  # bump to rewrite existing briefs in the new style (see brief_outdated for what 3 rewrites)
+# relative day words: right only on the day they were written, so briefs name the day and date instead
+RELATIVE_DAY_RE = re.compile(r"(?<![\u0980-\u09FF])(আজ|আজকে|আজকের|গতকাল|গতকালের|আগামীকাল|আগামীকালের|পরশু)(?![\u0980-\u09FF])")
+BD_TZ = timezone(timedelta(hours=6))
+
+
+def bd_time(d):
+    """A time as Bangladesh readers see it, e.g. 'Wednesday 9 December 2026, 14:10'."""
+    d = d.astimezone(BD_TZ)
+    return f"{d.strftime('%A')} {d.day} {d.strftime('%B %Y')}, {d.strftime('%H:%M')}"
+
+
+def brief_outdated(brief):
+    """Briefs to write again: an older style, except version-2 briefs, which are rewritten only when they
+    use relative day words (আজ, গতকাল, আগামীকাল) that may point to the wrong day."""
+    v = brief.get("v")
+    if v == BRIEF_VERSION:
+        return False
+    if v == 2:
+        return bool(RELATIVE_DAY_RE.search(brief.get("headline", "") + " " + brief.get("summary", "")))
+    return True
+CAT_NAMES = dict(config.CATEGORIES)
+BN_RANGE = ("ঀ", "৿")
+
+
+# ---------------------------------------------------------------- helpers
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def iso(d):
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if d else None
+
+
+def parse_iso(s):
+    return feeds.parse_date(s) if s else None
+
+
+def short_id(text):
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def chunks(seq, n):
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+def has_bangla(s):
+    return any(BN_RANGE[0] <= ch <= BN_RANGE[1] for ch in s or "")
+
+
+def skip_url(url):
+    low = url.lower()
+    return any(p in low for p in config.SKIP_URL_PATTERNS)
+
+
+def https(url, base=None):
+    """Absolute https image URL, or "" if unusable. Relative paths are resolved against the article URL."""
+    if not url:
+        return ""
+    url = html.unescape(url.strip())
+    if base and not url.startswith(("http://", "https://", "//", "data:")):
+        url = urllib.parse.urljoin(base, url)
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("http://"):
+        return "https://" + url[7:]
+    return url if url.startswith("https://") else ""
+
+
+# ---------------------------------------------------------------- state
+def empty_state():
+    return {"version": STATE_VERSION, "articles": {}, "clusters": {}, "feeds": {}, "runs": 0}
+
+
+def load_state(args):
+    if args.state_in:
+        if os.path.exists(args.state_in):
+            with open(args.state_in, encoding="utf-8") as f:
+                return json.load(f)
+        return empty_state()
+    url = os.environ.get("STATE_URL", "").strip()
+    if not url:
+        return empty_state()
+    status, text = net.fetch(url, check_robots=False)
+    if status == 200:
+        try:
+            st = json.loads(text)
+            if st.get("version") == STATE_VERSION:
+                return st
+        except ValueError:
+            pass
+        print("Previous state unreadable; starting fresh.")
+        return empty_state()
+    if status == 404:
+        print("No previous state found (first run).")
+        return empty_state()
+    sys.exit(f"Could not load previous state from {url} (HTTP {status}); stopping so good data is not replaced.")
+
+
+def prune(state, now):
+    cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
+    arts = state["articles"]
+    seen = state.setdefault("seen", {})
+    for u, a in arts.items():
+        seen.setdefault(u, a.get("first_seen") or iso(now))
+    week = now.timestamp() - 7 * 86400
+    for u in [u for u, t in seen.items() if (parse_iso(t) or now).timestamp() < week]:
+        del seen[u]
+    for u in [u for u, a in arts.items() if (parse_iso(a.get("published")) or now).timestamp() < cutoff]:
+        del arts[u]
+    for cid in list(state["clusters"]):
+        c = state["clusters"][cid]
+        c["articles"] = [u for u in c["articles"] if u in arts]
+        if not c["articles"]:
+            del state["clusters"][cid]
+
+
+def coverage(state, c):
+    return len({state["articles"][u]["source"] for u in c["articles"]})
+
+
+# ---------------------------------------------------------------- 1. collect
+def collect(sources, state, now, report):
+    first_run = not state["articles"]
+    window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
+    cutoff = now.timestamp() - window * 3600
+
+    looked_again, took, reads = set(), {}, {}  # for the "slowest sites" lines in the log
+
+    def work(src):
+        info = dict(state["feeds"].get(src["id"], {}))
+        nxt = parse_iso(info.get("next_check"))
+        if nxt and now < nxt:
+            return src, info, [], ["(paused)"]  # not answering lately: checked again at next_check
+        urls = src.get("feeds") or info.get("urls") or []
+        checked = parse_iso(info.get("checked_at"))
+        age = (now - checked).total_seconds() if checked else 10 ** 9
+        # look again daily; sites with nothing found are retried every 6 hours, failing feeds after 3 empty runs
+        # Searching a site for its news lists again costs 13-30 visits (1-2 minutes on slow sites), so a site whose
+        # lists work is searched again only once a week (was daily until 14 Dec 2026: up to 4 sites in one run).
+        # Lists that stop giving news are still searched again after 3 empty runs; sites with none every 6 hours.
+        stale = (age > 7 * 86400 or (not urls and age > 6 * 3600)
+                 or (urls and info.get("empty_runs", 0) >= 3))
+        notes = []
+        if not src.get("feeds") and stale:
+            urls, notes = feeds.discover(src)
+            looked_again.add(src["id"])
+            if not urls and info.get("good_urls"):
+                # the site turned us away this time (often only its homepage or robots.txt): keep trying the
+                # feeds that worked before instead of forgetting them
+                urls = list(info["good_urls"])
+                notes = notes + ["using the feeds that worked before"]
+            keepers = {k: info[k] for k in ("good_urls", "last_ok", "down_since") if k in info}
+            info = {"urls": urls, "checked_at": iso(now), "empty_runs": 0, **keepers}
+        if src.get("feeds"):
+            info["urls"] = list(src["feeds"])
+        items = []
+        for u in urls:
+            items += feeds.read_feed(u)
+        for it in items:
+            it["link"] = it["url"]  # as the site writes it: shown and shared in the app (readable Bangla stays Bangla)
+            it["url"] = net.canon_url(it["url"])  # one spelling per link: the same article is never "new" twice
+        # keep recent, unique, newsy items
+        home_path = urllib.parse.urlsplit(src["homepage"]).path.rstrip("/")
+        seen, keep = set(), []
+        for it in items:
+            if it["url"] in seen or skip_url(it["url"]):
+                continue
+            if home_path and not urllib.parse.urlsplit(it["url"]).path.startswith(home_path):
+                continue  # e.g. only /bengali on bbc.com
+            if it["title"] and not has_bangla(it["title"]):
+                continue  # English editions
+            if ((it["published"] is None or it.get("lastmod_only")) and it["url"] in state.get("seen", {})
+                    and it["url"] not in state["articles"]):
+                # Undated homepage link, or sitemap link with only a "last changed" time, already handled earlier:
+                # its page showed an old date (or it already left the app after 36 h). Not read again every run.
+                # (Before 13 Dec 2026 such links were re-read each run: বৈশাখী টিভি 15 visits for 0 new.)
+                continue
+            seen.add(it["url"])
+            pub = it["published"] or now
+            if pub.timestamp() < cutoff or pub.timestamp() > now.timestamp() + 3600:
+                continue
+            it["dated"] = it["published"] is not None and not it.get("lastmod_only")
+            it["published"] = pub
+            keep.append(it)
+        keep.sort(key=lambda i: i["published"], reverse=True)
+        keep = keep[:config.MAX_ITEMS_PER_SOURCE]
+        # the site works if it gave anything; a homepage with only already-seen or old links still counts as working
+        answered = bool(keep) or any(it.get("from_home") for it in items)
+        st = reads[src["id"]] = {}
+        keep = check_dates(keep, state, now, cutoff, stats=st)
+        # fill missing titles from the page (some sitemaps have no headline)
+        missing = [i for i in keep if not i["title"] and i["url"] not in state["articles"]][:25]
+        if missing:
+            st["headline reads"] = len(missing)
+        for it in missing:
+            ex = extract.extract(net.get(it["url"]))
+            it["title"], it["image"] = drop_site_name(ex["title"], src), it["image"] or ex["image"]
+        keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
+        info["empty_runs"] = 0 if answered else info.get("empty_runs", 0) + 1
+        if answered:
+            # working: back to every run
+            info["last_ok"] = iso(now)
+            info["good_urls"] = list(urls)
+            for k in ("down_since", "next_check"):
+                info.pop(k, None)
+        else:
+            # not working: check again after 6 h on the first day, then daily, then every 3 days
+            info.setdefault("down_since", iso(now))
+            down_h = (now - parse_iso(info["down_since"])).total_seconds() / 3600
+            wait = 6 if down_h < 24 else 24 if down_h < 72 else 72
+            last_ok = parse_iso(info.get("last_ok"))
+            if last_ok and (now - last_ok).total_seconds() < 72 * 3600:
+                wait = 2  # worked in the last 3 days: probably a short block or outage, so look again soon
+            info["next_check"] = iso(now + timedelta(hours=wait))
+        if notes:
+            info["notes"] = notes
+        elif not keep and urls:
+            probe = [u[len(feeds.HOMEPAGE):] if u.startswith(feeds.HOMEPAGE) else u for u in urls[:2]]
+            st = [net.fetch(u)[0] for u in probe]
+            info["notes"] = [f"feed gave no recent news: {u} " + ("blocked by robots.txt" if s == -1 else f"HTTP {s}")
+                             for u, s in zip(urls, st)]
+        elif keep:
+            info.pop("notes", None)
+        return src, info, keep, notes
+
+    def safe_work(src):
+        # one website misbehaving in an unexpected way must never stop the whole run
+        t0 = time.monotonic()
+        try:
+            return work(src)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! {src['id']}: unexpected problem ({type(e).__name__}: {str(e)[:120]}); skipped this run")
+            return src, dict(state["feeds"].get(src["id"], {})), [], []
+        finally:
+            took[src["id"]] = time.monotonic() - t0
+
+    new_urls = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for src, info, items, notes in pool.map(safe_work, sources):
+            state["feeds"][src["id"]] = info
+            added = 0
+            for it in items:
+                a = state["articles"].get(it["url"])
+                if a is None:
+                    state["articles"][it["url"]] = {
+                        "source": src["id"], "title": it["title"], "published": iso(it["published"]),
+                        "first_seen": iso(now), "image": https(it["image"], it["url"]), "image_caption": it["image_caption"],
+                        "section": feeds.section_from_url(it["url"]), "cluster": None, "dated": it["dated"],
+                        "link": it.get("link") if it.get("link") != it["url"] else None,
+                        "date_checked": it.get("date_checked", False),
+                    }
+                    new_urls.append(it["url"])
+                    added += 1
+                elif not a.get("image") and it["image"]:
+                    a["image"] = https(it["image"], it["url"])
+            report["sources"][src["id"]] = {"feeds": info.get("urls", []), "items": len(items), "new": added,
+                                            "discovery": info.get("notes", [])}
+            if notes == ["(paused)"]:
+                print(f"  {src['id']:<14} not answering lately; next check {info.get('next_check', '')[11:16]} UTC")
+            else:
+                print(f"  {src['id']:<14} feeds={len(info.get('urls', []))} items={len(items):>3} new={added:>3}")
+    slow_sites_report(sources, state, took, looked_again, reads)
+    return new_urls
+
+
+def slow_sites_report(sources, state, took, looked_again, reads=None, n=6, min_s=20):
+    """Log lines showing which sites made collecting slow, and why: how many visits, how long we paused between
+    them (the site's Crawl-delay), and whether its news lists were looked for again (done once a day)."""
+    rows = []
+    for src in sources:
+        s = took.get(src["id"], 0)
+        if s < min_s:
+            continue
+        urls = state["feeds"].get(src["id"], {}).get("urls", [])
+        hosts = {urllib.parse.urlsplit(u.split(":", 1)[1] if u.startswith(feeds.HOMEPAGE) else u).netloc
+                 for u in [src["homepage"], *urls]}
+        hosts.discard("")
+        visits = sum(net._visits.get(h, 0) for h in hosts)
+        waited = sum(net._waited.get(h, 0) for h in hosts)
+        fails = sum(net._host_fails.get(h, 0) for h in hosts)
+        why = [f"{visits} visits"] + [f"{k}: {v}" for k, v in (reads or {}).get(src["id"], {}).items()]
+        why.append(f"{waited:.0f}s pausing between visits, {max(0, s - waited):.0f}s waiting for the site to answer")
+        if fails:
+            why.append(f"{fails} network errors")
+        if src["id"] in looked_again:
+            why.append("looked for its news lists again")
+        rows.append((s, src["id"], why))
+    rows.sort(reverse=True)
+    if rows:
+        print(f"  slowest sites (of {len(took)}; 8 are read at a time):")
+        for s, sid, why in rows[:n]:
+            print(f"    {sid:<14} {s:>4.0f}s  ({', '.join(why)})")
+
+
+SITE_TAIL_RE = re.compile(r"^(.*\S)\s+([|\-–—])\s+([^|]+)$")
+
+
+def drop_site_name(title, src):
+    """Headlines read from a page's own <title> often end with the site's name: "… | খবরের কাগজ". That tail is not
+    part of the headline: it showed in the app's source list and went into story grouping and the AI's input
+    (found 14 Dec 2026). Removed when the tail is the site's name or address, or a short tail after "|"."""
+    m = SITE_TAIL_RE.match(title or "")
+    if not m:
+        return title
+    head, sep, tail = m.group(1), m.group(2), m.group(3).strip()
+    host = urllib.parse.urlsplit(src.get("homepage", "")).netloc.lower().removeprefix("www.")
+    is_site = tail == src.get("name") or (host and host.split(".")[0] in tail.lower().replace(" ", ""))
+    if is_site or (sep == "|" and len(tail.split()) <= 3):
+        return head
+    return title
+
+
+def clean_stored_titles(state, sources_by_id):
+    """Headlines stored before drop_site_name existed lose the site's name too (quick; nothing to do afterwards)."""
+    n = 0
+    for a in state["articles"].values():
+        t = drop_site_name(a.get("title", ""), sources_by_id.get(a.get("source"), {}))
+        if t != a.get("title"):
+            a["title"], n = t, n + 1
+    if n:
+        print(f"  {n} stored headlines: site name at the end removed")
+
+
+def check_dates(items, state, now, cutoff, limit=30, stats=None):
+    """News with no date of its own must prove it is new before it is used.
+    - Links read from a homepage (sites with no feed) carry no date at all, and such pages often keep weeks-old
+      stories on show. Their own page is read for the publish date: kept only if it is recent; dropped if the date
+      is old or cannot be found.
+    - Sitemap entries that only give a "last changed" time (an old article edited today looks new), and feed items
+      with no date, are checked the same way; if their page shows no date they are kept as before.
+    At most `limit` pages per source per run; homepage links beyond that wait for the next run."""
+    seen = state.setdefault("seen", {})
+    if items and net.is_slow(items[0]["url"]):
+        limit = min(limit, 3)  # the site asks for a long pause between visits: the rest wait for later runs
+    out, checked = [], 0
+    for it in items:
+        if it["dated"] or it["url"] in state["articles"]:
+            out.append(it)
+            continue
+        from_home = bool(it.get("from_home"))
+        if checked >= limit:
+            if not from_home:
+                out.append(it)
+            continue
+        checked += 1
+        if stats is not None:
+            stats["date checks"] = stats.get("date checks", 0) + 1
+        status, page = net.fetch(it["url"])
+        ex = extract.extract(page)
+        d = feeds.parse_date(ex.get("published"))
+        if d and cutoff <= d.timestamp() <= now.timestamp() + 3600:
+            it["published"], it["dated"] = d, True
+            if not it.get("image") and ex.get("image"):
+                it["image"] = ex["image"]
+            out.append(it)
+        elif d or from_home:
+            seen[it["url"]] = iso(now)  # old (or homepage link with no date): not news, and not looked at again
+        else:
+            it["date_checked"] = True  # sitemap entry whose page shows no date: kept as before
+            out.append(it)
+    return out
+
+
+def recheck_undated(state, now, limit=None):
+    """Stories already collected without a date (before dates were checked): read their pages once; drop the ones
+    that turn out to be old, and homepage links whose page shows no date at all.
+    Only articles of stories on show in the app (they have a brief): the rest are checked before a brief is written
+    for them, and leave the data after 36 hours anyway."""
+    limit = limit or config.DATE_RECHECK_PER_RUN
+    arts, clusters = state["articles"], state["clusters"]
+    todo = [u for u, a in arts.items() if not a.get("dated", True) and not a.get("date_checked")
+            and clusters.get(a.get("cluster"), {}).get("brief")]
+    left = max(0, len(todo) - limit)
+    todo = todo[:limit]
+    if not todo:
+        return
+    cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
+    homepage_only = {sid for sid, info in state["feeds"].items()
+                     if info.get("urls") and all(u.startswith(feeds.HOMEPAGE) for u in info["urls"])}
+    dropped = 0
+    for u, ex in fetch_pages(todo).items():
+        a = arts[u]
+        a["date_checked"] = True
+        d = feeds.parse_date(ex.get("published"))
+        if d and d.timestamp() <= now.timestamp() + 3600:
+            a["published"], a["dated"] = iso(d), True
+        old = d is not None and d.timestamp() < cutoff
+        if old or (d is None and a["source"] in homepage_only):
+            c = state["clusters"].get(a.get("cluster"))
+            if c and u in c["articles"]:
+                c["articles"].remove(u)
+                if not c["articles"]:
+                    del state["clusters"][a["cluster"]]
+            del arts[u]
+            state.setdefault("seen", {})[u] = iso(now)
+            dropped += 1
+    print(f"  checked the dates of {len(todo)} undated stories, removed {dropped} old ones"
+          + (f"; {left} more to check in the next runs" if left else ""))
+
+
+# ---------------------------------------------------------------- 2. group
+def group(state, new_urls):
+    arts, clusters = state["articles"], state["clusters"]
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    cents = {}
+    for cid, c in clusters.items():
+        cen = {}
+        for u in c["articles"]:
+            textsim.add_into(cen, idx.vec(arts[u]["title"]))
+        cents[cid] = textsim.normalized(cen)
+
+    def latest(c):
+        return max(parse_iso(arts[u]["published"]).timestamp() for u in c["articles"])
+
+    made = joined = 0
+    for u in sorted(new_urls, key=lambda u: arts[u]["published"]):
+        a = arts[u]
+        v = idx.vec(a["title"])
+        t = parse_iso(a["published"]).timestamp()
+        best, best_s = None, 0.0
+        for cid, cen in cents.items():
+            s = textsim.cosine(v, cen)
+            if s > best_s and abs(latest(clusters[cid]) - t) < 30 * 3600:
+                best, best_s = cid, s
+        if best is not None and best_s >= config.CLUSTER_THRESHOLD:
+            clusters[best]["articles"].append(u)
+            cen = {}
+            for m in clusters[best]["articles"]:
+                textsim.add_into(cen, idx.vec(arts[m]["title"]))
+            cents[best] = textsim.normalized(cen)
+            a["cluster"] = best
+            joined += 1
+        else:
+            cid = short_id(u)
+            clusters[cid] = {"articles": [u], "importance": None, "category": None, "scored_coverage": 0}
+            cents[cid] = v
+            a["cluster"] = cid
+            made += 1
+    print(f"  {made} new stories, {joined} articles joined existing stories")
+
+
+def titles_of(state, c, n=2):
+    out = []
+    for u in c["articles"]:
+        t = state["articles"][u]["title"].strip()
+        if t and t not in out:
+            out.append(t)
+        if len(out) >= n:
+            break
+    return out
+
+
+def same_links(state):
+    """Rewrites every stored link in its one standard spelling (see net.canon_url) and joins duplicates that
+    were stored under two spellings. Quick, and does nothing once everything is already in standard spelling."""
+    arts, clusters = state["articles"], state["clusters"]
+    renamed = {}
+    for u in list(arts):
+        cu = net.canon_url(u)
+        if cu != u:
+            renamed[u] = cu
+    if not renamed:
+        return
+    merged = 0
+    for old, new in renamed.items():
+        a = arts.pop(old)
+        a.setdefault("link", old)  # keep showing the link the way the site wrote it
+        if new in arts:  # the same article stored twice: keep the earlier copy
+            merged += 1
+            keep = arts[new] if arts[new]["published"] <= a["published"] else a
+            other = a if keep is arts[new] else arts[new]
+            arts[new] = keep
+        else:
+            arts[new] = a
+        for c in clusters.values():
+            c["articles"] = [renamed.get(x, x) for x in c["articles"]]
+            if c.get("agreed_photo") in renamed:
+                c["agreed_photo"] = renamed[c["agreed_photo"]]
+    for cid, c in clusters.items():  # each link once, and only in the story it belongs to
+        c["articles"] = list(dict.fromkeys(x for x in c["articles"] if x in arts and arts[x].get("cluster") == cid))
+    for cid in [cid for cid, c in clusters.items() if not c["articles"]]:
+        del clusters[cid]
+    seen = state.get("seen", {})
+    for u in list(seen):
+        cu = net.canon_url(u)
+        if cu != u:
+            seen[cu] = min(seen.pop(u), seen.get(cu, "9999"))
+    print(f"  links in standard spelling: {len(renamed)} rewritten, {merged} duplicates joined")
+
+
+def main_section(state, c):
+    secs = Counter(state["articles"][u]["section"] for u in c["articles"] if state["articles"][u]["section"])
+    return secs.most_common(1)[0][0] if secs else ""
+
+
+# ---------------------------------------------------------------- 3. AI editor
+EDITOR_SYSTEM = """EDITOR
+You are the news editor of a Bangla news-brief app for general readers in Bangladesh.
+You receive NEW ITEMS: headline clusters collected from many Bangladeshi news portals in the last day,
+and EXISTING STORIES already in the app. For every NEW item return:
+- category: one of {cats}
+- importance (1-10) for a general Bangladeshi reader:
+  9-10 major national or world events affecting many people (major disasters, nationwide decisions, elections, wars);
+  7-8 significant government or court decisions, big accidents with deaths, prices/economy changes people feel, national-team results;
+  5-6 notable news; 3-4 local or minor news;
+  1-2 NOT news for this app: opinion or columns, horoscope, recipes, lifestyle tips, quizzes, rumours or gossip
+  about private lives, sponsored content, photo galleries, "today in history", job circulars, prayer times.
+  Judge entertainment, sports, technology, education and health news fairly within their own field: a film or
+  drama release, a music or award event, a notable artist's news, a big league or tournament result, a new phone
+  or app launch, exam results or admission news are real news (usually 4-7), not gossip.
+  "outlets" = how many different portals covered it. More outlets usually means more important.
+- same_as: the id (Nxx or Exx) of another item about the SAME specific event (same accident, same match,
+  same announcement), otherwise "". Same topic is not enough; it must be the same event.
+Return one object per NEW item."""
+
+
+def gemini_out(ai):
+    """Gemini cannot help any more this run: every model down / used up, or too many failed tries."""
+    return ai.exhausted or getattr(ai, "errors", 0) >= getattr(ai, "max_errors", 10 ** 9)
+
+
+def pick_ai(ai, backup):
+    """Gemini first; then Gemma, then Groq (fast), then the slow backups (OVHcloud, Z.ai) and OpenRouter, each
+    only when the one before is out for this run. Slow backups are only started early in a run. None = stop."""
+    limit = getattr(ai, "deadline", None)
+    if limit and time.time() > limit:
+        if not getattr(ai, "late_said", False):
+            ai.late_said = True
+            print(f"  ! this run has spent {config.AI_TIME_LIMIT_MIN} minutes on AI work; "
+                  "the remaining stories wait for the next run")
+        return None
+    if not gemini_out(ai):
+        return ai if ai.available else None
+    helpers = list(getattr(ai, "helpers", []))
+    order = ([h for h in helpers if not getattr(h, "after_groq", False)] + [backup]
+             + [h for h in helpers if getattr(h, "after_groq", False)])
+    late = time.time() > limit - (config.AI_TIME_LIMIT_MIN - config.SLOW_BACKUP_START_MIN) * 60 if limit else False
+    for helper in order:
+        if helper is None or not helper.available:
+            continue
+        if late and getattr(helper, "slow", False):
+            if not getattr(helper, "late_said", False):
+                helper.late_said = True
+                print(f"  ! {helper.label} is slow (over a minute per answer); not started this late in the run")
+            continue
+        return helper
+    return None
+
+
+def role(ai, backup, client):
+    """How each AI is used: its name in the log, its tag on briefs, and how much work it gets per request."""
+    if getattr(client, "role", None):
+        return client.role  # the free backups describe themselves (llm.py)
+    if client is backup and backup is not None:
+        return dict(name="emergency backup (Groq)", tag="backup", ed_batch=config.GROQ_EDITOR_BATCH,
+                    ed_calls=config.GROQ_EDITOR_CALLS, batch=config.GROQ_SUMMARY_BATCH,
+                    chars=config.GROQ_EXCERPT_CHARS, outlets=2, all_existing=False)
+    return dict(name="Gemini", tag="gemini", ed_batch=config.EDITOR_BATCH, ed_calls=None,
+                batch=config.SUMMARY_BATCH, chars=config.EXCERPT_CHARS, outlets=None, all_existing=True)
+
+
+BACKUP_TAGS = ("backup", "gemma", "mistral", "ovh", "zai", "openrouter")  # briefs from these are rewritten by Gemini later if important
+
+
+def handed_over(ai, backup, client):
+    """The client just failed and another one can take the same work."""
+    nxt = pick_ai(ai, backup)
+    return nxt is not None and nxt is not client
+
+
+def run_editor(state, ai, backup=None):
+    clusters = state["clusters"]
+    todo = [cid for cid, c in clusters.items()
+            if c.get("importance") is None or coverage(state, c) >= c.get("scored_coverage", 0) + 2]
+    todo.sort(key=lambda cid: (max(state["articles"][u]["published"] for u in clusters[cid]["articles"]),
+                               coverage(state, clusters[cid])),
+              reverse=True)  # newest headlines first
+    todo = todo[:config.MAX_EDITOR_ITEMS_PER_RUN]
+    if not todo:
+        return
+    existing = [cid for cid, c in clusters.items() if c.get("brief")]
+    existing.sort(key=lambda cid: clusters[cid].get("summarized_at", ""), reverse=True)
+    emap = {f"E{i}": cid for i, cid in enumerate(existing[:300], 1)}
+    elines = [f"{eid} | {clusters[cid]['brief']['headline']}" for eid, cid in emap.items()]
+
+    schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+        "id": {"type": "STRING"},
+        "category": {"type": "STRING", "enum": config.CATEGORY_IDS},
+        "importance": {"type": "INTEGER"},
+        "same_as": {"type": "STRING"},
+    }, "required": ["id", "category", "importance", "same_as"]}}
+    system = EDITOR_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS))
+
+    merges, scored = [], 0
+    editor_cap = max(2, int(ai.max_calls * 0.4))  # keep most of the run's AI answers for writing briefs
+    pos, announced = 0, False
+    while pos < len(todo):
+        client = pick_ai(ai, backup)
+        if client is None:
+            print("  (AI call limit for this run reached; remaining stories wait for the next run)")
+            break
+        if client is ai and getattr(ai, "ok_calls", 0) >= editor_cap:
+            print("  (editor's share of this run's AI calls used; remaining headlines are judged next run)")
+            break
+        r_ = role(ai, backup, client)
+        if r_["ed_calls"] is not None and client.ok_calls >= r_["ed_calls"]:
+            break
+        if client is not ai and announced is not client:
+            print(f"  Gemini is out; {r_['name']} judges the newest headlines")
+            announced = client
+        size = r_["ed_batch"]
+        batch, pos = todo[pos:pos + size], pos + size
+        ex = elines if r_["all_existing"] else elines[:60]  # small backups get a shorter list (per-minute token limit)
+        nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
+        nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
+                  + " / ".join(titles_of(state, clusters[cid])) for nid, cid in nmap.items()]
+        prompt = ("EXISTING STORIES:\n" + ("\n".join(ex) or "(none)")
+                  + "\n\nNEW ITEMS:\n" + "\n".join(nlines))
+        result = client.json(system, prompt, schema, temperature=0.1)
+        if result is None and handed_over(ai, backup, client):
+            pos -= size  # this AI just went out: hand these same headlines to the next one
+            continue
+        result = result or []
+        for r in result if isinstance(result, list) else []:
+            cid = nmap.get(str(r.get("id", "")).strip())
+            if not cid or cid not in clusters:
+                continue
+            c = clusters[cid]
+            cat = r.get("category")
+            c["category"] = cat if cat in CAT_NAMES else "others"
+            try:
+                c["importance"] = max(1, min(10, int(r.get("importance", 1))))
+            except (TypeError, ValueError):
+                c["importance"] = 1
+            c["scored_coverage"] = coverage(state, c)
+            scored += 1
+            same = str(r.get("same_as") or "").strip()
+            target = nmap.get(same) or emap.get(same)
+            if target and target != cid:
+                merges.append((cid, target))
+    merged = apply_merges(state, merges)
+    print(f"  editor scored {scored} stories, merged {merged} duplicates")
+
+
+def apply_merges(state, merges):
+    clusters, parent = state["clusters"], {}
+
+    def find(x):
+        while parent.get(x, x) != x:
+            x = parent[x]
+        return x
+
+    for a, b in merges:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            continue
+        # keep the one that already has a brief, else the bigger one
+        ca, cb = clusters.get(ra), clusters.get(rb)
+        if ca is None or cb is None:
+            continue
+        keep_b = bool(cb.get("brief")) or (not ca.get("brief") and len(cb["articles"]) >= len(ca["articles"]))
+        src, dst = (ra, rb) if keep_b else (rb, ra)
+        parent[src] = dst
+    n = 0
+    for src in list(parent):
+        dst = find(src)
+        if src == dst or src not in state["clusters"] or dst not in state["clusters"]:
+            continue
+        s, d = state["clusters"][src], state["clusters"][dst]
+        for u in s["articles"]:
+            if u not in d["articles"]:
+                d["articles"].append(u)
+                state["articles"][u]["cluster"] = dst
+        d["importance"] = max(d.get("importance") or 0, s.get("importance") or 0) or None
+        d["category"] = d.get("category") or s.get("category")
+        d["scored_coverage"] = coverage(state, d)
+        del state["clusters"][src]
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 4. AI briefs
+BRIEF_SYSTEM = """You write short news briefs in standard Bangla (প্রমিত বাংলা) for a Bangladeshi news app.
+Each STORY has excerpts from one to three news portals reporting the same event. For each story return:
+- headline: a clear, neutral Bangla headline of at most 12 words, in your own words.
+- summary: 3 to 6 sentences, about 60 to 100 words in total (never more than 100), in your own words. Say what happened, who, where, when,
+  and the key number or consequence. Use ONLY facts stated in the excerpts; never add facts. If the portals give
+  different figures, mention that or attribute the figure to its source. Neutral tone: no opinion, no clickbait,
+  no emojis, no exclamation marks. Do not copy sentences from the excerpts. End sentences with "।".
+  If the excerpts are thin, write fewer sentences rather than guessing.
+- Main point: the headline and the first sentence must tell the SAME main news as the outlets' own headlines. Do not
+  replace it with a side detail from further down an article (figures, background); side details may follow in
+  later sentences. A statement by a minister, official, politician or anyone else is news: report it as said by
+  them, in neutral words (e.g. "অর্থমন্ত্রী বলেছেন, ..."). Reporting who said what is not giving an opinion.
+- Dates: today is {today} (Bangladesh time). Each outlet shows when it was published; words like আজ, গতকাল,
+  আগামীকাল or "this morning" in an excerpt count from that outlet's publish date, not from today. Readers see the
+  brief for a day or more, so never write আজ, গতকাল, আগামীকাল, পরশু or similar in the headline or summary: name the
+  weekday and date instead, e.g. "বৃহস্পতিবার (১০ ডিসেম্বর)". If an excerpt's weekday and date disagree, trust the date.
+- category: one of {cats}
+- skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery).
+Write everything in Bangla script (names of foreign people and places may stay as commonly written in Bangla news)."""
+
+
+def build_excerpts(state, cid, sources_by_id):
+    c = state["clusters"][cid]
+    arts = state["articles"]
+    picked, seen_src = [], set()
+    # earliest reporting first, one article per outlet
+    for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
+        s = arts[u]["source"]
+        if s in seen_src:
+            continue
+        seen_src.add(s)
+        picked.append(u)
+        if len(picked) >= config.SOURCES_PER_STORY:
+            break
+    return picked
+
+
+def apply_page_date(article, ex, now):
+    """An article without a feed date takes the publish time printed on its own page."""
+    if article.get("dated", True) or not ex.get("published"):
+        return
+    d = feeds.parse_date(ex["published"])
+    if d and d.timestamp() <= now.timestamp() + 3600:
+        article["published"] = iso(d)
+        article["dated"] = True
+
+
+def polite_subset(urls, per_slow_site=3):
+    """Pages to read now, in an order that takes turns between sites. A site that asks for a long pause between
+    visits (robots.txt Crawl-delay, e.g. 10 s) gets at most 3 page reads per batch; the rest wait for a later
+    run. Without this, one slow site would hold up all the page readers for minutes."""
+    by_site, keep, held, slow = {}, [], 0, set()
+    for u in urls:
+        site = urllib.parse.urlsplit(u).netloc
+        n = by_site.get(site, 0)
+        if net.is_slow(u):
+            slow.add(site)
+            if n >= per_slow_site:
+                held += 1
+                continue
+        by_site[site] = n + 1
+        keep.append((n, u))
+    keep.sort(key=lambda x: x[0])  # 1st page of every site, then 2nd of every site, ...
+    return [u for _, u in keep], held, slow
+
+
+def fetch_pages(urls):
+    urls, held, slow = polite_subset(urls)
+    if held:
+        print(f"  {held} article pages left for a later run (sites asking for a pause between visits: "
+              + ", ".join(sorted(slow)) + ")")
+
+    def one(u):
+        status, page = net.fetch(u)
+        ex = extract.extract(page)
+        ex["status"] = status
+        return u, ex
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(pool.map(one, urls))
+
+
+def write_briefs(state, ai, sources_by_id, now, backup=None):
+    clusters, arts = state["clusters"], state["articles"]
+
+    def first_time(c):
+        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
+        return min(parse_iso(arts[u]["published"]) for u in dated)
+
+    def age_h(c):
+        return (now - first_time(c)).total_seconds() / 3600
+
+    def eligible(c):
+        imp = c.get("importance")
+        if imp is not None and imp < 7 and age_h(c) > config.FRESH_HOURS and not c.get("brief"):
+            return False  # old news: only the big stories are still worth a new brief
+        # rewrite: briefs in an old style, and important briefs the emergency backup wrote while Gemini was out
+        old = c.get("brief") and (brief_outdated(c["brief"]) or (
+            c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE) or (
+            # a brief already shown whose headline matches no outlet headline: written again with feedback
+            c.get("off_topic_try") == 1 or (
+                not c.get("off_topic_once") and not c.get("off_topic_try")
+                and off_topic(c["brief"].get("headline", ""), [arts[u]["title"] for u in c["articles"]]))))
+        if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
+            return False
+        cov = coverage(state, c)
+        return imp >= config.MIN_IMPORTANCE or (cov >= config.WIDE_COVERAGE and imp >= config.MIN_IMPORTANCE_IF_WIDELY_COVERED)
+
+    def rank(cid):
+        # importance and outlet count, plus a bonus for fresh news so new stories are never stuck behind old ones
+        c = clusters[cid]
+        fresh = max(0.0, 10 - age_h(c))  # up to +10 for news from the last hours
+        return c["importance"] * 2 + min(coverage(state, c), 6) + fresh
+
+    main = sorted((cid for cid, c in clusters.items() if eligible(c)), key=rank, reverse=True)
+    # make sure every category tab has stories: top up thin categories with their best remaining news
+    have = Counter(c.get("category") for c in clusters.values() if c.get("brief"))
+    picked = set(main)
+    extra = []
+    for cat in config.CATEGORY_IDS:
+        need = config.CATEGORY_MIN - have[cat]
+        if need <= 0:
+            continue
+        pool = [cid for cid, c in clusters.items()
+                if c.get("category") == cat and cid not in picked and not c.get("brief")
+                and (c.get("importance") or 0) >= 3 and c.get("brief_failed", 0) < 2
+                and age_h(c) <= config.FRESH_HOURS]
+        pool.sort(key=rank, reverse=True)
+        extra += pool[:need]
+    todo = (extra[:config.MAX_SUMMARIES_PER_RUN // 3] + main)[:config.MAX_SUMMARIES_PER_RUN]
+    if not todo:
+        print("  no new stories need a brief")
+        return
+
+    picks = {cid: build_excerpts(state, cid, sources_by_id) for cid in todo}
+    pages = fetch_pages([u for us in picks.values() for u in us])
+    for u, ex in pages.items():
+        mark_tried(arts[u], ex["status"])
+        apply_page_date(arts[u], ex, now)
+        note_page_photo(arts[u], ex, u)
+    # a story whose pages all turn out to be old (dates found only now) is not news: no brief
+    cutoff = now.timestamp() - config.WINDOW_HOURS * 3600
+    old = [cid for cid in todo if all(arts[u].get("dated", True) and parse_iso(arts[u]["published"]).timestamp() < cutoff
+                                      for u in clusters[cid]["articles"])]
+    if old:
+        todo = [cid for cid in todo if cid not in old]
+        print(f"  skipped {len(old)} stories that turned out to be old news")
+
+    schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+        "id": {"type": "STRING"}, "headline": {"type": "STRING"}, "summary": {"type": "STRING"},
+        "category": {"type": "STRING", "enum": config.CATEGORY_IDS}, "skip": {"type": "BOOLEAN"},
+    }, "required": ["id", "headline", "summary", "category", "skip"]}}
+    system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
+
+    done = off_topic_n = fallback_n = kept_n = 0
+    off_topic_eg, fallback_eg = [], []
+    by_helper = {}
+    pos, announced = 0, False
+    while pos < len(todo):
+        client = pick_ai(ai, backup)
+        if client is None:
+            print("  (AI call limit for this run reached; remaining briefs wait for the next run)")
+            break
+        r_ = role(ai, backup, client)
+        on_backup = client is not ai  # Gemma, Mistral or Groq
+        if on_backup and announced is not client:
+            print(f"  Gemini is out; {r_['name']} writes the most important new stories")
+            if not announced:
+                # backups write fewer briefs: the last 3 hours' news goes first, so the feed stays current
+                rest = todo[pos:]
+                recent = [cid for cid in rest if age_h(clusters[cid]) <= 3]
+                older = [cid for cid in rest if age_h(clusters[cid]) > 3]
+                todo = todo[:pos] + recent + older
+            announced = client
+        size = r_["batch"]
+        batch, pos = todo[pos:pos + size], pos + size
+        if on_backup:
+            batch = [cid for cid in batch if (clusters[cid].get("brief") or {}).get("by") not in BACKUP_TAGS]
+            if not batch:
+                continue  # already has a backup brief; waits for Gemini to rewrite it
+        chars = r_["chars"]
+        smap, blocks = {}, []
+        for i, cid in enumerate(batch, 1):
+            parts = []
+            for u in picks[cid][:r_["outlets"]]:
+                ex = pages.get(u) or {}
+                body = (ex.get("text") or ex.get("description") or "").strip()[:chars]
+                when = bd_time(parse_iso(arts[u]["published"])) if arts[u].get("dated", True) else "unknown"
+                parts.append(f"Outlet: {sources_by_id[arts[u]['source']]['name']}\nPublished: {when}\n"
+                             f"Headline: {arts[u]['title']}\nText: {body or '(headline only)'}")
+            if not any("Text: (headline only)" not in p for p in parts) and len(parts) < 2:
+                clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
+                continue  # too little to summarise honestly; try again next run
+            sid = f"S{i}"
+            smap[sid] = cid
+            note = ""
+            if clusters[cid].get("off_topic_try") == 1:  # second try: tell the AI what went wrong the first time
+                outlet_heads = " / ".join(f'"{arts[u]["title"]}"' for u in picks[cid][:3])
+                note = (f'NOTE: your earlier headline for this story was "{clusters[cid].get("off_topic_prev", "")}". '
+                        f"It does not match the outlets' main point. The outlets' headlines: {outlet_heads}. "
+                        "Write the headline about that main point, in plain factual words (who, what, where); "
+                        "do not copy a question or a teaser.\n")
+            blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n{note}" + "\n---\n".join(parts))
+        if not blocks:
+            continue
+        raw = client.json(system, "\n\n".join(blocks), schema, temperature=0.3)
+        if raw is None and handed_over(ai, backup, client):
+            pos -= size  # this AI just went out: hand these same stories to the next one
+            continue
+        if raw is None and getattr(client, "last_error", False):
+            continue  # AI trouble, not the stories' fault: they are tried again next run
+        result = raw or []
+        got = set()
+        for r in result if isinstance(result, list) else []:
+            cid = smap.get(str(r.get("id", "")).strip())
+            if not cid or cid not in clusters:
+                continue
+            got.add(cid)
+            c = clusters[cid]
+            if r.get("skip"):
+                c["importance"] = 1
+                continue
+            summary = clean_summary(r.get("summary", ""))
+            headline = (r.get("headline") or "").strip().strip("।")
+            if not has_bangla(summary) or len(summary) < 40:
+                c["brief_failed"] = c.get("brief_failed", 0) + 1
+                continue
+            if not has_bangla(headline):
+                headline = titles_of(state, c, 1)[0]
+            outlet_titles = [arts[u]["title"] for u in picks[cid]]
+            if off_topic(headline, outlet_titles):
+                if not c.get("off_topic_try") and not c.get("off_topic_once"):
+                    # 1st time: written again next run, and the AI is told what went wrong
+                    c["off_topic_try"], c["off_topic_prev"] = 1, headline[:120]
+                    off_topic_n += 1
+                    if len(off_topic_eg) < 2:
+                        off_topic_eg.append(f"AI: {headline[:50]} | outlet: {outlet_titles[0][:50]}")
+                    continue
+                if c.get("off_topic_try") == 1:
+                    # 2nd time still off: use the plainest outlet headline (never a question or teaser)
+                    plain = plain_outlet_headline(state, picks[cid], sources_by_id)
+                    if plain:
+                        headline = plain
+                        fallback_n += 1
+                        if len(fallback_eg) < 2:
+                            fallback_eg.append(plain[:60])
+                    else:
+                        kept_n += 1
+            if c.get("off_topic_try") == 1:
+                c["off_topic_try"] = 2  # done: never sent back again
+                c.pop("off_topic_prev", None)
+            if r.get("category") in CAT_NAMES:
+                c["category"] = r["category"]
+            c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
+                          "by": r_["tag"]}
+            if client is not ai:
+                who = r_["name"]
+                if client is backup and backup is not None and getattr(client, "used_model", None):
+                    who = f"backup Groq {client.used_model.split('/')[-1]}"  # which Groq model wrote it
+                by_helper[who] = by_helper.get(who, 0) + 1
+            c["summarized_at"] = iso(now)
+            c["summarized_coverage"] = coverage(state, c)
+            done += 1
+        for cid in smap.values():
+            if cid not in got:
+                clusters[cid]["brief_failed"] = clusters[cid].get("brief_failed", 0) + 1
+    extra_note = ", ".join(f"{n} by {name}" for name, n in by_helper.items())
+    print(f"  wrote {done} new briefs" + (f" ({extra_note})" if extra_note else ""))
+    if off_topic_n:
+        print(f"  {off_topic_n} briefs told a different point than the outlets' headlines; written again next run")
+        for eg in off_topic_eg:
+            print(f"    e.g. {eg}")
+    if fallback_n:
+        print(f"  {fallback_n} briefs still off the point on the 2nd try: the outlet's own headline is used"
+              + "".join(f"\n    e.g. {eg}" for eg in fallback_eg))
+    if kept_n:
+        print(f"  {kept_n} briefs still off the point on the 2nd try, but every outlet headline looks like a teaser:"
+              " the AI's headline is kept")
+
+
+def headline_words(text):
+    """Words of a headline (same cleaning as story grouping: joiners removed, common small words dropped)."""
+    return [w for w in textsim.tokens(text) if len(w) >= 3 and not w.isdigit()]
+
+
+BN_SIGNS = re.compile(r"[\u0981-\u0983\u09BC\u09BE-\u09CD\u09D7]")  # vowel signs, hasanta, chandrabindu ...
+
+
+# Common Bangla word endings (plural, case, emphasis). Removed before comparing, so নারীদের / নারীর → নারী,
+# জেলের → জেল, দিনেও → দিনে. Longest first; the word must keep at least 2 letters.
+BN_ENDINGS = ("গুলোর", "গুলো", "দের", "েরা", "ের", "রা", "কে", "তে", "য়", "র", "ও", "ই", "টি", "টা")
+
+
+def bn_stem(w):
+    for e in BN_ENDINGS:
+        if w.endswith(e) and len(w) - len(e) >= 2:
+            return w[:-len(e)]
+    return w
+
+
+def same_word(a, b):
+    """Two Bangla words are the same word when their consonants start the same way, whatever vowel signs and
+    endings follow: লবণাক্ত / লবণের, ঢাকা / ঢাকায় / ঢাকার, নিহত / নিহতের, জেলে / জেলের, নারীদের / নারীর.
+    Words whose stem has only 1–2 consonants must match exactly (দাম = দাম, দিন = দিনেও)."""
+    # Each word is tried both as written and without its ending, because some words end in an ending-like letter
+    # of their own (সাগর, শহর, বিহার): সাগর / সাগরে still match.
+    for x in {a, bn_stem(a)}:
+        for y in {b, bn_stem(b)}:
+            sa, sb = BN_SIGNS.sub("", x), BN_SIGNS.sub("", y)
+            n = min(3, len(sa), len(sb))
+            if (sa == sb) if n < 3 else (sa[:n] == sb[:n]):
+                return True
+    return False
+
+
+def off_topic(headline, outlet_titles):
+    """True when the AI's headline shares not one word with ANY of the outlets' headlines: then the brief tells a
+    different story (e.g. a side detail from the end of the article) instead of the news itself.
+    Never true when an outlet headline is missing or not in Bangla (nothing to compare with)."""
+    mine = headline_words(headline)
+    titles = [t for t in outlet_titles if t]
+    if not mine or not titles or not all(has_bangla(t) for t in titles):
+        return False
+    return not any(same_word(a, b) for t in titles for b in headline_words(t) for a in mine)
+
+
+TEASER_RE = re.compile(r"[?？!]|যা জানা গেল|জেনে নিন|দেখুন|ভিডিও|কী বললেন|যা বললেন|অবাক|চমক|ভাইরাল|"
+                       r"^\s*কেন\s|কেন এত|কারণ জানলে|এবার কী")
+QUOTE_CHARS = "'\"‘’“”"
+
+
+def plain_outlet_headline(state, urls, sources_by_id):
+    """The outlets' headline to show when the AI twice wrote about another point: a plain, factual one (no question,
+    teaser, or headline that is only a quote), the one sharing most words with the other outlets'; None if none."""
+    arts, best, best_score = state["articles"], None, (-1,)
+    titles = {u: drop_site_name(arts[u]["title"], sources_by_id.get(arts[u]["source"], {})).strip() for u in urls}
+    for u, t in titles.items():
+        # a headline with a quote in it ("…, 'এ ঘটনা যে কারও জীবনে ঘটতে পারে'") is a teaser more often than not
+        if not has_bangla(t) or len(t.split()) < 3 or TEASER_RE.search(t) or any(q in t for q in QUOTE_CHARS):
+            continue
+        mine = headline_words(t)
+        shared = sum(any(same_word(a, b) for a in mine for b in headline_words(o)) for v, o in titles.items() if v != u)
+        score = (shared, len(mine), len(t))  # agrees with most outlets; then the more informative headline
+        if score > best_score:
+            best, best_score = t, score
+    return best
+
+
+def clean_summary(s):
+    s = " ".join((s or "").split())
+    parts = [p.strip() for p in s.replace("!", "।").split("।") if p.strip()]
+    s = "। ".join(parts[:6])
+    if s and not s.endswith(("।", "?")):
+        s += "।"
+    return s[:1200]
+
+
+def mark_tried(article, status):
+    """Stop re-reading a page once it answered, or after 3 failed tries (network trouble is retried)."""
+    article["img_tries"] = article.get("img_tries", 0) + 1
+    if status in (200, 401, 403, 404, 410) or article["img_tries"] >= 3:
+        article["img_tried"] = True
+
+
+FEED_SIZE = 600        # stories in news.json (more than this makes each app refresh heavier on mobile data)
+IMPORTANT_KEEP = 75    # of those, the highest-scored stories are kept even when older than the newest 525
+IMAGE_CHECK = 3  # version of the photo check; photos judged by an older, stricter check are judged again
+
+
+def usable_image(article):
+    rejected = article.get("image_ok") is False and article.get("image_check") == IMAGE_CHECK
+    return bool(article.get("image")) and not rejected
+
+
+def note_page_photo(article, ex, url):
+    """Remember the photo printed on the article's own page. It is used when the news-list photo is missing or
+    dead; otherwise the news-list photo stays (page photos often carry the outlet's logo banner)."""
+    if ex.get("status") in (200, 401, 403, 404, 410) or article.get("img_tries", 0) >= 3:
+        article["page_done"] = True
+    img = https(ex.get("image", ""), url)
+    if not img:
+        return False
+    article["page_image"] = img
+    if not usable_image(article) and img != article.get("image"):
+        article["image"] = img
+        article.pop("image_ok", None)
+        article.pop("image_check", None)
+    return True
+
+
+def verify_images(state, limit=120):
+    """Check the photo each story will actually show (same choice as pick_image), when not checked yet; dead links
+    are dropped and the next photo is checked on the next pass. (Until 14 Dec 2026 the oldest article's photo was
+    checked, while the photo shown could be another outlet's: a dead cdn.dhakapost.com link reached the app.)"""
+    arts, todo = state["articles"], []
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
+    for c in state["clusters"].values():
+        if not c.get("brief"):
+            continue
+        with_photo, _ = photo_order(state, c, fit_scores(state, c, idx), stand_ins)
+        if with_photo and arts[with_photo[0]].get("image_check") != IMAGE_CHECK:
+            todo.append(with_photo[0])  # the photo shown now; if it fails, the next one is checked next pass
+    todo = todo[:limit]
+    if not todo:
+        return
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda u: (u, net.image_ok(arts[u]["image"])), todo))
+    bad = 0
+    swapped = 0
+    for u, ok in results:
+        a = arts[u]
+        a["image_ok"] = ok
+        a["image_check"] = IMAGE_CHECK
+        if not ok and a.get("page_image") and a["page_image"] != a["image"]:
+            a["image"] = a["page_image"]  # news-list photo is dead: use the article page's photo instead
+            a.pop("image_ok", None)
+            a.pop("image_check", None)
+            swapped += 1
+        bad += not ok
+    print(f"  checked {len(todo)} photo links, {bad} did not load" + (f", {swapped} replaced by the article page's photo" if swapped else ""))
+
+
+SIZE_SUFFIX_RE = re.compile(r"([-_](\d{2,4}x\d{2,4}|thumb|thumbnail|small|medium|large|scaled|og|fb))+$", re.I)
+
+
+IMG_EXT_RE = re.compile(r"\.(jpe?g|png|webp|gif|avif|bmp)$", re.I)
+
+
+def photo_key(url):
+    """One photo's address for comparing, without size/cache settings after "?" (photo.jpg?w=800 = photo.jpg).
+    When the address names no image file and the file is in the "?" part instead, the whole address is kept:
+    করতোয়া's photos are all /watermarked?source=images/...jpg, so cutting at "?" made every করতোয়া photo look
+    like one picture used for many stories (a site stand-in) and none was ever shown (found 14 Dec 2026)."""
+    base, _, query = url.partition("?")
+    if query and not IMG_EXT_RE.search(base.rstrip("/")):
+        return url
+    return base
+
+
+def photo_core(url):
+    """The photo's own file name, without folder, size suffix ("-768x432") or extension: the part that stays the
+    same in every copy of one photo on a site."""
+    base, _, query = url.partition("?")
+    if query and not IMG_EXT_RE.search(base.rstrip("/")):
+        base = query.split("=", 1)[-1]  # the file is named in the "?" part (করতোয়া: watermarked?source=images/x.jpg)
+    name = urllib.parse.unquote(base.rstrip("/").rsplit("/", 1)[-1])
+    name = name.rsplit(".", 1)[0]
+    return SIZE_SUFFIX_RE.sub("", name)
+
+
+def confirm_photos(state, sources_by_id, limit=None):
+    """Double-check the one photo chosen for each story against the article's own page. The news list (feed or
+    sitemap) can pair an article with the wrong photo; the page shows what the outlet really used. If the list's
+    photo is nowhere on the page, the page's own main photo is used instead. Each article page is read once."""
+    limit = limit or config.PHOTO_CONFIRM_PER_RUN
+    arts, clusters = state["articles"], state["clusters"]
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
+    todo = []
+    shown = sorted((c for c in clusters.values() if c.get("brief")),
+                   key=lambda c: max(arts[u]["published"] for u in c["articles"]), reverse=True)
+    for c in shown:
+        u, image = pick_image(state, c, sources_by_id, fit_scores(state, c, idx), stand_ins)
+        if image and not arts[u].get("photo_confirmed") and len(photo_core(arts[u]["image"])) >= 6:
+            todo.append(u)
+        if len(todo) >= limit:
+            break
+    todo = polite_subset(todo)[0]
+    if not todo:
+        return
+
+    def one(u):
+        status, page = net.fetch(u)
+        return u, status, page
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(one, todo))
+    replaced = 0
+    for u, status, page in results:
+        a = arts[u]
+        if status != 200 or not page:
+            a["confirm_tries"] = a.get("confirm_tries", 0) + 1
+            a["photo_confirmed"] = a["confirm_tries"] >= 3  # page not reachable: keep the photo
+            continue
+        a["photo_confirmed"] = True
+        if photo_core(a["image"]) in page:
+            continue  # the list's photo is on the article page: correct
+        own = https(extract.extract(page).get("image", ""), u)
+        if own and photo_key(own) not in stand_ins and photo_core(own) != photo_core(a["image"]):
+            a["image"] = own
+            a["image_caption"] = ""
+            a.pop("image_ok", None)
+            a.pop("image_check", None)
+            replaced += 1
+    print(f"  double-checked {len(results)} story photos against their article pages, {replaced} replaced by the page's own photo")
+
+
+def photo_hash(data):
+    """Fingerprints of a photo: 64-bit difference hashes of its middle part at four sizes. Copies of one photo -
+    resized, re-compressed, cropped a little differently or with an outlet's logo strip - get a nearly equal
+    fingerprint at one of the sizes. Returns a list of 4 numbers, or None."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.draft("L", (320, 320))
+        im = im.convert("L")
+        w, h = im.size
+        out = []
+        for part in (0.5, 0.6, 0.7, 0.8):
+            side = int(min(w, h) * part)
+            if side < 16:
+                return None
+            left, top = (w - side) // 2, (h - side) // 2
+            px = im.crop((left, top, left + side, top + side)).resize((9, 8), Image.LANCZOS).tobytes()
+            bits = 0
+            for r in range(8):
+                for col in range(8):
+                    bits = (bits << 1) | (px[r * 9 + col] > px[r * 9 + col + 1])
+            out.append(bits)
+        return out
+    except Exception:
+        return None
+
+
+def photo_distance(a, b):
+    """Smallest number of differing bits between two photos' fingerprints, over all size pairs (0 = same)."""
+    return min(bin(x ^ y).count("1") for x in a for y in b)
+
+
+SAME_PHOTO_BITS = 10  # fingerprints this close (out of 64) are the same photo
+
+
+def agree_photos(state, sources_by_id, limit=None, per_story=6):
+    """For stories covered by 3+ outlets with photos: download their photos and prefer the one that SEVERAL outlets
+    use (usually the news agency's photo of the event). An outlet's own unrelated illustration (a file photo) is
+    used by nobody else, so it loses. If no two outlets share a photo, nothing changes. No AI is used."""
+    limit = limit or config.PHOTO_COMPARE_PER_RUN
+    arts, clusters = state["articles"], state["clusters"]
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
+    work = []
+    shown = sorted((c for c in clusters.values() if c.get("brief")),
+                   key=lambda c: max(arts[u]["published"] for u in c["articles"]), reverse=True)
+    for c in shown:
+        fit = fit_scores(state, c, idx)
+        cands, used = [], set()
+        for u in photo_order(state, {**c, "agreed_photo": None}, fit, stand_ins)[0]:
+            if arts[u]["source"] not in used:
+                used.add(arts[u]["source"])
+                cands.append(u)
+        cands = cands[:per_story]
+        key = "|".join(sorted(cands))
+        if len(cands) < 3 or c.get("agree_key") == key:
+            continue
+        work.append((c, cands, key, fit))
+        if len(work) >= limit:
+            break
+    if not work:
+        return
+    need = sorted({u for _, cands, _, _ in work for u in cands
+                   if "photo_hash" not in arts[u] or arts[u].get("hash_of") != arts[u]["image"]})
+
+    def one(u):
+        data = net.image_bytes(https(arts[u]["image"]))
+        return u, (photo_hash(data) if data else None)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for u, h in pool.map(one, need):
+            arts[u]["photo_hash"], arts[u]["hash_of"] = h, arts[u]["image"]
+    switched = 0
+    for c, cands, key, fit in work:
+        hashes = {u: arts[u].get("photo_hash") for u in cands if arts[u].get("photo_hash") is not None}
+        votes = {u: sum(1 for v, hv in hashes.items() if v != u and photo_distance(h, hv) <= SAME_PHOTO_BITS)
+                 for u, h in hashes.items()}
+        before = pick_image(state, c, sources_by_id, fit, stand_ins)[0]
+        best = max(votes.values(), default=0)
+        c["agreed_photo"] = next((u for u in cands if votes.get(u) == best), None) if best >= 1 else None
+        c["agree_key"] = key  # decided; looked at again only when the story gets other photos
+        switched += pick_image(state, c, sources_by_id, fit, stand_ins)[0] != before
+    print(f"  compared photos of {len(work)} stories across outlets, {switched} now use a photo several outlets share")
+
+
+def backfill_images(state, now, limit=60):
+    """Briefs without a working photo: look at the other outlets' pages for one (a few per run)."""
+    arts, jobs = state["articles"], []
+    for c in state["clusters"].values():
+        if not c.get("brief") or any(usable_image(arts[u]) for u in c["articles"]):
+            continue
+        untried = [u for u in c["articles"] if not arts[u].get("page_done") and arts[u].get("img_tries", 0) < 3]
+        jobs += untried[:3]
+    jobs = jobs[:limit]
+    if not jobs:
+        return
+    found = 0
+    for u, ex in fetch_pages(jobs).items():
+        mark_tried(arts[u], ex["status"])
+        apply_page_date(arts[u], ex, now)
+        if note_page_photo(arts[u], ex, u):
+            found += 1
+    print(f"  looked for missing photos on {len(jobs)} pages, found {found}")
+
+
+# ---------------------------------------------------------------- 5. output
+def fit_scores(state, c, idx):
+    """How well each article's headline agrees with the OTHER headlines of the same story (0..1). An article that
+    was grouped in by mistake (shares a few words, but is about something else) scores far below the rest."""
+    arts = state["articles"]
+    vecs = {u: idx.vec(arts[u]["title"]) for u in c["articles"]}
+    if len(vecs) < 3:
+        return {u: 1.0 for u in vecs}
+    total = {}
+    for v in vecs.values():
+        textsim.add_into(total, v)
+    out = {}
+    for u, v in vecs.items():
+        others = {k: total[k] - v.get(k, 0.0) for k in total}
+        out[u] = textsim.cosine(v, textsim.normalized(others))
+    return out
+
+
+def shared_images(state, min_stories=3):
+    """Photo links that one outlet uses for several DIFFERENT stories. That is the site's stand-in picture (logo
+    banner, a stock photo) shown when an article has no photo of its own, not a photo of the news."""
+    seen = {}
+    for a in state["articles"].values():
+        img = a.get("image")
+        if img and a.get("cluster"):
+            seen.setdefault(photo_key(img), set()).add(a["cluster"])
+    return {img for img, cl in seen.items() if len(cl) >= min_stories}
+
+
+def photo_order(state, c, fit=None, stand_ins=frozenset()):
+    """Articles of a story that may give its photo, best first: the earliest reports whose headline clearly agrees
+    with the story, then ones that agree less well; a far-off headline or a site's stand-in picture never."""
+    arts = state["articles"]
+    ordered = sorted(c["articles"], key=lambda u: arts[u]["published"])
+    if fit and len(ordered) >= 3:
+        best = max(fit.values())
+        strong = [u for u in ordered if fit.get(u, 0) >= best * 0.6]
+        ordered = strong + [u for u in ordered if u not in strong and fit.get(u, 0) >= best * 0.3]
+    out = []
+    for u in ordered:
+        img = https(arts[u].get("image", "")) if usable_image(arts[u]) else ""
+        if img and photo_key(img) not in stand_ins:
+            out.append(u)
+    # a photo that several outlets use (an agency photo of the event) beats one outlet's own illustration
+    agreed = c.get("agreed_photo")
+    if agreed in out:
+        out.remove(agreed)
+        out.insert(0, agreed)
+    return out, ordered
+
+
+def pick_image(state, c, sources_by_id, fit=None, stand_ins=frozenset()):
+    """The story's photo, and the article it comes from (listed first under বিস্তারিত)."""
+    arts = state["articles"]
+    with_photo, ordered = photo_order(state, c, fit, stand_ins)
+    if with_photo:
+        u = with_photo[0]
+        src = sources_by_id.get(arts[u]["source"], {})
+        return u, {"url": https(arts[u]["image"]), "credit": f"ছবি: {src.get('name', arts[u]['source'])}",
+                   "source": src.get("name", ""), "caption": arts[u].get("image_caption", "")[:200]}
+    return (ordered[0] if ordered else None), None
+
+
+def build_output(state, sources_by_id, now):
+    arts, stories = state["articles"], []
+    idx = textsim.Index([a["title"] for a in arts.values()])
+    raw = shared_images(state)
+    stand_ins = raw | {photo_key(https(u)) for u in raw}
+    if raw:
+        print(f"  {len(raw)} site stand-in pictures (one picture used for 3+ different stories) not used as news photos")
+    for cid, c in state["clusters"].items():
+        if not c.get("brief"):
+            continue
+        primary, image = pick_image(state, c, sources_by_id, fit_scores(state, c, idx), stand_ins)
+        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
+        times = sorted(parse_iso(arts[u]["published"]) for u in dated)
+        last = max(parse_iso(arts[u]["published"]) for u in c["articles"])
+        srcs, seen = [], set()
+        for u in ([primary] if primary else []) + sorted(c["articles"], key=lambda u: arts[u]["published"]):
+            s = arts[u]["source"]
+            if s in seen:
+                continue
+            seen.add(s)
+            srcs.append({"name": sources_by_id.get(s, {}).get("name", s), "url": arts[u].get("link") or u,
+                         "title": arts[u]["title"]})
+        age_h = (now - times[0]).total_seconds() / 3600
+        cov = len(seen)
+        score = round((c.get("importance") or 1) * 10 + min(cov, 8) * 4 - age_h * 1.5, 1)
+        cat = c.get("category") if c.get("category") in CAT_NAMES else "others"
+        stories.append({
+            "id": cid,
+            "headline": c["brief"]["headline"],
+            "summary": c["brief"]["summary"],
+            "category": cat,
+            "category_name": CAT_NAMES[cat],
+            "importance": c.get("importance"),
+            "coverage": cov,
+            "published_at": iso(times[0]),
+            "updated_at": iso(last),
+            "score": score,
+            "ai": c["brief"].get("by", "gemini"),  # which AI wrote the brief (shown with ?ai in the page address)
+            "image": image,
+            "sources": srcs,
+        })
+    # the feed holds FEED_SIZE stories: the most important ones of the last 36 hours always stay (so "important first"
+    # in the app never loses yesterday's big news), the rest are the newest
+    top = {s["id"] for s in sorted(stories, key=lambda s: s["score"], reverse=True)[:IMPORTANT_KEEP]}
+    stories.sort(key=lambda s: s["published_at"], reverse=True)  # newest first; apps can re-sort by "score"
+    room = FEED_SIZE - len(top)
+    kept = [s for s in stories if s["id"] in top or (s["id"] not in top and (room := room - 1) >= 0)]
+    return {
+        "version": 1,
+        "generated_at": iso(now),
+        "categories": [{"id": k, "name": v} for k, v in config.CATEGORIES],
+        "count": len(kept),
+        "stories": kept,
+    }
+
+
+def ai_budget(state, now):
+    """Spread the daily free quota over the day: per-run limit = fair share of what is left (bursts allowed)."""
+    pacific = now - timedelta(hours=8)  # quota day starts at midnight US Pacific
+    rec = state.setdefault("ai_day", {})
+    if rec.get("date") != pacific.strftime("%Y-%m-%d"):
+        rec.clear()
+        rec.update(date=pacific.strftime("%Y-%m-%d"), calls=0)
+    used = rec.setdefault("models", {})
+    remaining = sum(max(0, config.model_daily_limit(m) - used.get(m, 0)) for m in config.GEMINI_MODELS)
+    runs_left = max(1.0, (24 - pacific.hour - pacific.minute / 60) * config.RUNS_PER_HOUR)
+    per_run = min(config.MAX_LLM_CALLS_PER_RUN, remaining, max(4, math.ceil(2 * remaining / runs_left)))
+    return per_run, rec
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="site")
+    ap.add_argument("--state-in", help="read previous state from this file instead of STATE_URL")
+    ap.add_argument("--mock", action="store_true", help="use a fake AI (offline test)")
+    ap.add_argument("--discover", action="store_true", help="only report which feeds work for each source")
+    args = ap.parse_args()
+
+    sources = config.load_sources()
+    sources_by_id = {s["id"]: s for s in sources}
+
+    if args.discover:
+        for s in sources:
+            urls, notes = (s["feeds"], ["(set in sources.json)"]) if s.get("feeds") else feeds.discover(s)
+            print(f"{s['id']:<14} {'OK ' if urls else 'NONE'} {'; '.join(notes)}")
+        return
+
+    now = now_utc()
+    state = load_state(args)
+    state["runs"] = state.get("runs", 0) + 1
+    report = {"started": iso(now), "sources": {}}
+    ai = llm.MockLLM() if args.mock else llm.Gemini()
+    backup = None if args.mock else llm.Groq()
+    if backup is not None and not backup.key:
+        backup = None  # no GROQ_API_KEY secret: no emergency backup
+    if not args.mock:
+        ai.helpers = llm.make_helpers()  # free backups tried in order when Gemini is out
+        resting = state.setdefault("helpers_failed", {})
+        for h in ai.helpers:
+            failed = parse_iso(resting.get(h.label))
+            if failed and now - failed < timedelta(minutes=config.HELPER_REST_MIN):
+                h.exhausted = True  # failed in a recent run: skipped for now so the outage costs less time
+                h.resting = True
+    budget, ai_day = ai_budget(state, now)
+    if not args.mock:
+        ai.max_calls = budget
+        ai.day_counts = ai_day["models"]  # shared: counts are saved with the state
+        for h in getattr(ai, "helpers", []):
+            if hasattr(h, "day_counts"):
+                h.day_counts = ai_day["models"]  # Gemma models count against their own daily allowance
+        today = ", ".join(f"{m.replace('gemini-', '')} {ai_day['models'].get(m, 0)}/{config.model_daily_limit(m)}"
+                          for m in config.GEMINI_MODELS if config.model_daily_limit(m) > 0)
+        print(f"AI budget this run: {budget} answers (used today: {today})")
+        for h in getattr(ai, "helpers", []):
+            if getattr(h, "resting", False):
+                print(f"Backup {h.label} skipped this run (failed at {state['helpers_failed'][h.label][11:16]} UTC; "
+                      f"tried again {config.HELPER_REST_MIN} minutes after that)")
+            else:
+                print(h.ready_line(ai_day))
+        if backup is not None:
+            backup.day_by = dict(ai_day.get("groq_by_model") or {})
+            if not backup.day_by and ai_day.get("groq_tokens"):
+                backup.day_by[config.GROQ_MODEL] = ai_day["groq_tokens"]  # saved by an older version
+            print(backup.ready_line())
+        down_at = parse_iso(state.get("gemini_down_at"))
+        if down_at and now - down_at < timedelta(minutes=90):
+            ai.quick = True
+            print("Gemini was down in a recent run: short retries this time, so the backup starts sooner")
+    if not args.mock and not ai.key:
+        print("WARNING: GEMINI_API_KEY is not set; collecting only, no briefs this run.")
+
+    t0 = now_utc()
+
+    def took():
+        sec = int((now_utc() - t0).total_seconds())
+        return f"[{sec // 60}m{sec % 60:02d}s]"
+
+    print("1) Collecting")
+    prune(state, now)
+    same_links(state)
+    clean_stored_titles(state, sources_by_id)
+    new_urls = collect(sources, state, now, report)
+    recheck_undated(state, now)
+    new_urls = [u for u in new_urls if u in state["articles"]]
+    print(f"2) Grouping same-event headlines {took()}")
+    group(state, new_urls)
+    # the AI time limit counts from here, so a slow collecting step never eats into the AI's time
+    ai.deadline = time.time() + config.AI_TIME_LIMIT_MIN * 60
+    print(f"3) AI editor: importance, category, duplicates {took()}")
+    run_editor(state, ai, backup)
+    print(f"4) AI briefs {took()}")
+    write_briefs(state, ai, sources_by_id, now, backup)
+    verify_images(state)
+    backfill_images(state, now)
+    agree_photos(state, sources_by_id)
+    confirm_photos(state, sources_by_id)
+    verify_images(state)
+    print(f"5) Writing output {took()}")
+    ai_day["calls"] += ai.calls
+    if getattr(ai, "ok_calls", 0):
+        state.pop("gemini_down_at", None)  # Gemini answered: back to normal retries
+    elif getattr(ai, "all_down", False):
+        state["gemini_down_at"] = iso(now)
+    if backup is not None:
+        ai_day["groq_by_model"] = backup.day_by
+    for h in getattr(ai, "helpers", []):
+        if h.ok_calls:
+            state.setdefault("helpers_failed", {}).pop(h.label, None)  # it works again
+        elif h.calls and h.exhausted and not getattr(h, "resting", False):
+            state.setdefault("helpers_failed", {})[h.label] = iso(now)  # tried and failed: rest for a while
+    out = build_output(state, sources_by_id, now)
+
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, "news.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    with open(os.path.join(args.out, "state.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+    report["source_health"] = []
+    for s_ in sources:
+        f = state["feeds"].get(s_["id"], {})
+        if f.get("down_since"):
+            why = (f.get("notes") or ["no news found"])[-1]
+            report["source_health"].append(
+                f"{s_['id']}: NOT WORKING since {f['down_since'][:16]} UTC; last worked {(f.get('last_ok') or 'never')[:16]}; "
+                f"next check {f.get('next_check', '')[:16]} UTC; reason: {why}")
+        else:
+            report["source_health"].append(f"{s_['id']}: working (last news {(f.get('last_ok') or '')[:16]} UTC)")
+    report["photo_problems"] = [f"{host}: {what} x{n}" for (host, what), n in net.PHOTO_PROBLEMS.most_common(20)]
+    report["stories_without_photo"] = sum(1 for s in out["stories"] if not s.get("image"))
+    report.update({"finished": iso(now_utc()), "stories": out["count"], "ai_calls": ai.calls,
+                   "ai_model": ai.used_model, "tokens_in": ai.tokens_in, "tokens_out": ai.tokens_out,
+                   "articles_tracked": len(state["articles"]), "groups": len(state["clusters"])})
+    with open(os.path.join(args.out, "report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    web = os.path.join(config.ROOT, "web", "index.html")
+    if os.path.exists(web):
+        shutil.copy(web, os.path.join(args.out, "index.html"))
+    by = ", ".join(f"{m.replace('gemini-', '')}: {n}" for m, n in getattr(ai, "answered_by", {}).items()) or "Gemini: 0"
+    answers, t_in, t_out = getattr(ai, "ok_calls", ai.calls), ai.tokens_in, ai.tokens_out
+    if backup is not None and backup.ok_calls:
+        by = ", ".join([by] + [f"Groq {m.split('/')[-1]}: {n}" for m, n in backup.answered_by.items()])
+        answers += backup.ok_calls
+        t_in, t_out = t_in + backup.tokens_in, t_out + backup.tokens_out
+    fails = getattr(ai, "errors", 0) + (backup.errors if backup is not None else 0)
+    for helper in getattr(ai, "helpers", []):
+        label = helper.label
+        fails += helper.errors
+        if helper.ok_calls:
+            by = f"{by}, {label}: {helper.ok_calls}"
+            answers += helper.ok_calls
+            t_in, t_out = t_in + helper.tokens_in, t_out + helper.tokens_out
+    print(f"Done in {took()[1:-1]}: {out['count']} stories in feed | AI answers {answers} ({by}), failed tries {fails} | "
+          f"tokens in/out {t_in}/{t_out}")
+    for name, client in [("Gemini", ai)] + [(h.label, h) for h in getattr(ai, "helpers", [])] + [("Groq", backup)]:
+        note = llm.timing_note(name, getattr(client, "times", []) if client is not None else [])
+        if note:
+            print("  " + note)
+
+if __name__ == "__main__":
+    main()
