@@ -1452,10 +1452,20 @@ def build_output(state, sources_by_id, now):
     # the feed holds FEED_SIZE stories: the most important ones of the last 36 hours always stay (so "important first"
     # in the app never loses yesterday's big news), the rest are the newest
     top = {s["id"] for s in sorted(stories, key=lambda s: s["score"], reverse=True)[:IMPORTANT_KEEP]}
+    # The rest of the room goes to the stories with the most recent reporting (their newest article), not the most
+    # recent FIRST report: a story first reported yesterday that outlets cover again today stays in the feed. Until
+    # 16 Dec 2026 the first report decided, and fresh briefs for such stories fell out of the feed at once (e.g. a
+    # 4-outlet story first reported 24 h earlier). The order in the feed is unchanged: newest first report first.
+    chosen, room = set(top), FEED_SIZE - len(top)
+    for s_ in sorted(stories, key=lambda s: s["updated_at"], reverse=True):
+        if room <= 0:
+            break
+        if s_["id"] not in chosen:
+            chosen.add(s_["id"])
+            room -= 1
     stories.sort(key=lambda s: s["published_at"], reverse=True)  # newest first; apps can re-sort by "score"
-    room = FEED_SIZE - len(top)
-    kept = [s for s in stories if s["id"] in top or (s["id"] not in top and (room := room - 1) >= 0)]
-    feed_report(state, stories, kept, now)
+    kept = [s for s in stories if s["id"] in chosen]
+    feed_report(state, stories, kept, now, top)
     return {
         "version": 1,
         "generated_at": iso(now),
@@ -1465,19 +1475,21 @@ def build_output(state, sources_by_id, now):
     }
 
 
-def feed_report(state, stories, kept, now):
+def feed_report(state, stories, kept, now, top=()):
     """Log lines: how far back the feed reaches, and stories whose brief was written in THIS run but that did not
     fit in the feed (the feed is ordered by when the news was first published, so a brief written now for news first
     reported many hours ago can fall outside the 600). Added 15 Dec 2026 to find a missing story; log only."""
     if not kept:
         return
     in_feed = {s["id"] for s in kept}
-    oldest = min(parse_iso(s["published_at"]) for s in kept)
-    print(f"  feed reaches back {(now - oldest).total_seconds() / 3600:.1f} h ({len(kept)} stories)")
+    rest = [s for s in kept if s["id"] not in top] or kept  # the 75 most important stay whatever their age
+    reach = min(parse_iso(s["updated_at"]) for s in rest)
+    print(f"  feed holds stories reported in the last {(now - reach).total_seconds() / 3600:.1f} h "
+          f"(+ the {len(top)} most important of 36 h; {len(kept)} stories)")
     fresh = iso(now)
     cut = [s for s in stories if s["id"] not in in_feed and state["clusters"][s["id"]].get("summarized_at") == fresh]
     if cut:
-        print(f"  {len(cut)} briefs written this run did not fit in the feed (news first reported too long ago):")
+        print(f"  {len(cut)} briefs written this run did not fit in the feed (no outlet reported it lately):")
         for s in cut[:3]:
             age = (now - parse_iso(s["published_at"])).total_seconds() / 3600
             print(f"    e.g. {s['headline'][:60]} (first reported {age:.0f} h ago, {s['coverage']} outlets)")
