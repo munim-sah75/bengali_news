@@ -1117,6 +1117,22 @@ def mark_tried(article, status):
 
 FEED_SIZE = 600        # stories in news.json (more than this makes each app refresh heavier on mobile data)
 IMPORTANT_KEEP = 75    # of those, the highest-scored stories are kept even when older than the newest 525
+# Feed rule (16 Dec 2026): the other places go first to stories that have used the least of their "shelf life":
+# big stories (3+ outlets, or AI importance 7+) last longer, minor ones (1 outlet and importance 5 or less) shorter,
+# like Google News / Ground News favour timely stories that many outlets cover. To go back to the old rule (newest
+# reporting first, whatever the size), set FEED_BY_SIZE = False.
+FEED_BY_SIZE = True
+SHELF_HOURS = {"big": 18, "normal": 10, "minor": 6}  # only the ratios matter: minor ages 1.7x faster than normal
+
+
+def story_size(s):
+    """'big', 'minor' or 'normal' for the feed rule."""
+    imp, cov = s.get("importance") or 0, s.get("coverage") or 1
+    if cov >= 3 or imp >= 7:
+        return "big"
+    if cov <= 1 and imp <= 5:
+        return "minor"
+    return "normal"
 IMAGE_CHECK = 3  # version of the photo check; photos judged by an older, stricter check are judged again
 
 
@@ -1472,7 +1488,14 @@ def build_output(state, sources_by_id, now):
     # 16 Dec 2026 the first report decided, and fresh briefs for such stories fell out of the feed at once (e.g. a
     # 4-outlet story first reported 24 h earlier). The order in the feed is unchanged: newest first report first.
     chosen, room = set(top), FEED_SIZE - len(top)
-    for s_ in sorted(stories, key=lambda s: s["updated_at"], reverse=True):
+
+    def used_shelf(s):  # share of its shelf life a story has used since it was last reported
+        hours = (now - parse_iso(s["updated_at"])).total_seconds() / 3600
+        return hours / SHELF_HOURS[story_size(s)]
+
+    order = (sorted(stories, key=used_shelf) if FEED_BY_SIZE
+             else sorted(stories, key=lambda s: s["updated_at"], reverse=True))
+    for s_ in order:
         if room <= 0:
             break
         if s_["id"] not in chosen:
@@ -1501,6 +1524,14 @@ def feed_report(state, stories, kept, now, top=()):
     reach = min(parse_iso(s["updated_at"]) for s in rest)
     print(f"  feed holds stories reported in the last {(now - reach).total_seconds() / 3600:.1f} h "
           f"(+ the {len(top)} most important of 36 h; {len(kept)} stories)")
+    if FEED_BY_SIZE:
+        parts = []
+        for size in ("big", "normal", "minor"):
+            group = [s for s in rest if story_size(s) == size]
+            if group:
+                back = max((now - parse_iso(s["updated_at"])).total_seconds() / 3600 for s in group)
+                parts.append(f"{len(group)} {size} (back {back:.0f} h)")
+        print("  feed by story size: " + ", ".join(parts))
     fresh = iso(now)
     cut = [s for s in stories if s["id"] not in in_feed and state["clusters"][s["id"]].get("summarized_at") == fresh]
     if cut:
