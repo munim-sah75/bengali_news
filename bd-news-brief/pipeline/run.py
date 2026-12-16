@@ -865,7 +865,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
-    done = off_topic_n = fallback_n = kept_n = 0
+    done = off_topic_n = fallback_n = kept_n = text_ok_n = 0
     off_topic_eg, fallback_eg = [], []
     by_helper = {}
     pos, announced = 0, False
@@ -954,9 +954,15 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                         off_topic_eg.append(f"AI: {headline[:50]} | outlet: {outlet_titles[0][:50]}")
                     continue
                 if c.get("off_topic_try") == 1:
-                    # 2nd time still off: use the plainest outlet headline (never a question or teaser)
-                    plain = plain_outlet_headline(state, picks[cid], sources_by_id)
-                    if plain:
+                    # 2nd time still off. If the AI's headline matches the first few sentences of an outlet's article,
+                    # it is about the right news in plainer words than an emotional outlet headline ("বাবাকে
+                    # বলেছিল…", 16 Dec 2026): keep it. Otherwise use the plainest outlet headline (never a teaser).
+                    openings = [x for x in (article_opening(pages.get(u)) for u in picks[cid]) if has_bangla(x)]
+                    matches_text = bool(openings) and not off_topic(headline, openings)
+                    plain = None if matches_text else plain_outlet_headline(state, picks[cid], sources_by_id)
+                    if matches_text:
+                        text_ok_n += 1
+                    elif plain:
                         headline = plain
                         fallback_n += 1
                         if len(fallback_eg) < 2:
@@ -990,6 +996,9 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     if fallback_n:
         print(f"  {fallback_n} briefs still off the point on the 2nd try: the outlet's own headline is used"
               + "".join(f"\n    e.g. {eg}" for eg in fallback_eg))
+    if text_ok_n:
+        print(f"  {text_ok_n} briefs off the outlets' headlines on the 2nd try, but matching their articles' opening:"
+              " the AI's headline is kept")
     if kept_n:
         print(f"  {kept_n} briefs still off the point on the 2nd try, but every outlet headline looks like a teaser:"
               " the AI's headline is kept")
@@ -1048,6 +1057,11 @@ def article_lead(ex):
     return re.split(r"[।\n]", body, maxsplit=1)[0][:250] if body else ""
 
 
+def article_opening(ex, n=600):
+    """The first ~600 letters of an outlet's article (its first few sentences)."""
+    return ((ex or {}).get("text") or (ex or {}).get("description") or "").strip()[:n]
+
+
 TEASER_RE = re.compile(r"[?？!]|যা জানা গেল|জেনে নিন|দেখুন|ভিডিও|কী বললেন|যা বললেন|অবাক|চমক|ভাইরাল|"
                        r"^\s*কেন\s|কেন এত|কারণ জানলে|এবার কী")
 QUOTE_CHARS = "'\"‘’“”"
@@ -1076,12 +1090,13 @@ def redo_quoted_fallbacks(state):
     arts, n = state["articles"], 0
     for c in state["clusters"].values():
         h = (c.get("brief") or {}).get("headline", "")
-        if (c.get("off_topic_try") == 2 and any(q in h for q in QUOTE_CHARS)
+        if (c.get("off_topic_try") == 2 and not c.get("fallback_redone")
                 and any(h == arts[u]["title"] for u in c["articles"] if u in arts)):
-            c["off_topic_try"], c["off_topic_prev"] = 1, h
+            # an outlet headline used as the fallback before 16 Dec 2026: checked once more with the article rule
+            c["off_topic_try"], c["off_topic_prev"], c["fallback_redone"] = 1, h, True
             n += 1
     if n:
-        print(f"  {n} briefs showing a quoted outlet headline: written again by the AI")
+        print(f"  {n} briefs showing an outlet's own headline: written again by the AI (once)")
 
 
 def clean_summary(s):
