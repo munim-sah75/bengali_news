@@ -1122,13 +1122,15 @@ IMPORTANT_KEEP = 75    # of those, the highest-scored stories are kept even when
 # like Google News / Ground News favour timely stories that many outlets cover. To go back to the old rule (newest
 # reporting first, whatever the size), set FEED_BY_SIZE = False.
 FEED_BY_SIZE = True
-SHELF_HOURS = {"big": 18, "normal": 10, "minor": 6}  # only the ratios matter: minor ages 1.7x faster than normal
+SHELF_HOURS = {"big": 30, "normal": 10, "minor": 6}  # only the ratios matter: minor ages 1.7x faster than normal
+# 17 Dec 2026: "big" was 3+ outlets OR importance 7+; ~60% of stories qualified, so big ones gained only ~1 h in the
+# evening. Now only clearly big stories count (3+ outlets with importance 6+, or importance 8+), with a longer shelf.
 
 
 def story_size(s):
-    """'big', 'minor' or 'normal' for the feed rule."""
+    """'big' (3+ outlets and importance 6+, or importance 8+), 'minor' (1 outlet, importance 5 or less) or 'normal'."""
     imp, cov = s.get("importance") or 0, s.get("coverage") or 1
-    if cov >= 3 or imp >= 7:
+    if (cov >= 3 and imp >= 6) or imp >= 8:
         return "big"
     if cov <= 1 and imp <= 5:
         return "minor"
