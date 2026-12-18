@@ -97,8 +97,9 @@
     {
       "id": "somoynews",
       "name": "সময় নিউজ",
-      "homepage": "https://somoynews.tv",
-      "feeds": [],
+      "homepage": "https://somoynews.com.bd",
+      "feeds": ["homepage:https://somoynews.com.bd/"],
+      "note": "18 Dec 2026: moved from somoynews.tv (now redirects) to somoynews.com.bd. Its sitemap lists only section pages, so the links on its homepage are read; homepage links must pass the date check. Checked from a Bangladeshi connection.",
       "enabled": true
     },
     {
@@ -286,8 +287,9 @@
     {
       "id": "independenttv",
       "name": "ইনডিপেনডেন্ট টিভি",
-      "homepage": "https://www.independent24.com",
-      "feeds": [],
+      "homepage": "https://www.itvbd.com",
+      "feeds": ["https://www.itvbd.com/news-sitemap.xml"],
+      "note": "18 Dec 2026: Independent TV moved from independent24.com (timing out) to itvbd.com. Read from its news sitemap, which gives every story's headline and time. To undo: set feeds back to [].",
       "enabled": true
     },
     {
@@ -345,7 +347,8 @@
       "id": "dhakatribunebn",
       "name": "ঢাকা ট্রিবিউন বাংলা",
       "homepage": "https://bangla.dhakatribune.com",
-      "feeds": [],
+      "feeds": ["https://bangla.dhakatribune.com/news-sitemap.xml"],
+      "note": "18 Dec 2026: its robots.txt lists the English site's sitemaps (www.dhakatribune.com), whose headlines are dropped as not Bangla. Locked to the Bangla news sitemap (headlines and times).",
       "enabled": true
     },
     {
@@ -358,15 +361,17 @@
     {
       "id": "bd24live",
       "name": "বিডি২৪লাইভ",
-      "homepage": "https://www.bd24live.com",
-      "feeds": [],
+      "homepage": "https://www.bd24live.com/bangla",
+      "feeds": ["https://www.bd24live.com/bangla/feed/"],
+      "note": "18 Dec 2026: bd24live.com is now the English site; the Bangla site moved to /bangla, with an RSS feed at /bangla/feed/ (Bangla headlines and times). Checked from a Bangladeshi connection.",
       "enabled": true
     },
     {
       "id": "manobkantha",
       "name": "মানবকণ্ঠ",
-      "homepage": "https://www.manobkantha.com.bd",
-      "feeds": [],
+      "homepage": "https://manobkantha.com.bd",
+      "feeds": ["homepage:https://manobkantha.com.bd/"],
+      "note": "18 Dec 2026: www.manobkantha.com.bd has a broken certificate (it is issued for manobkantha.com.bd only), and its sitemaps point to a demo. subdomain, so the links on its homepage are read; homepage links must pass the date check.",
       "enabled": true
     },
     {
@@ -438,6 +443,7 @@
       "name": "গাজী টিভি",
       "homepage": "https://www.gtvbd.com",
       "feeds": [],
+      "note": "18 Dec 2026: gtvbd.com redirects to unrelated ad/spam sites (checked from a Bangladeshi connection). Left on: nothing from another site is taken (only Bangla headlines linking to gtvbd.com count), and it stays paused while it gives nothing. Not switched off, because stories already collected from it need it in this list.",
       "enabled": true
     },
     {
@@ -545,6 +551,78 @@
       "name": "শেয়ার বিজ",
       "homepage": "https://www.sharebiz.net",
       "feeds": [],
+      "enabled": true
+    },
+    {
+      "id": "unb",
+      "name": "ইউএনবি",
+      "homepage": "https://unb.com.bd/bangla",
+      "feeds": ["homepage:https://unb.com.bd/bangla/"],
+      "note": "Added 18 Dec 2026. News agency (like BSS). Its site has no feed or sitemap and mixes English and Bangla, so only the links on its Bangla homepage are read; homepage links must pass the date check.",
+      "enabled": true
+    },
+    {
+      "id": "nagorik",
+      "name": "নাগরিক টিভি",
+      "homepage": "https://nagorik.com",
+      "feeds": ["https://nagorik.com/feed/"],
+      "note": "Added 18 Dec 2026. Read from its RSS feed (Bangla headlines and times); its homepage also lists a comments feed, which must not be read.",
+      "enabled": true
+    },
+    {
+      "id": "banglatv",
+      "name": "বাংলা টিভি",
+      "homepage": "https://banglatv.tv",
+      "feeds": ["https://banglatv.tv/feed/"],
+      "note": "Added 18 Dec 2026. Read from its RSS feed (Bangla headlines and times).",
+      "enabled": true
+    },
+    {
+      "id": "satv",
+      "name": "এসএ টিভি",
+      "homepage": "https://www.satv.tv",
+      "feeds": ["https://www.satv.tv/feed/"],
+      "note": "Added 18 Dec 2026. Read from its RSS feed (Bangla headlines and times); the sitemap in its robots.txt is an old third-party copy.",
+      "enabled": true
+    },
+    {
+      "id": "deepto",
+      "name": "দীপ্ত টিভি",
+      "homepage": "https://deeptonews.com",
+      "feeds": ["https://deeptonews.com/feed/"],
+      "note": "Added 18 Dec 2026. Deepto TV's news website, read from its RSS feed. It posts only a few stories a day (none yet on 18 Dec by 11 PM). Its address contains 'news', so automatic search would treat its general sitemap as a news list; hence the fixed feed.",
+      "enabled": true
+    },
+    {
+      "id": "amarsangbad",
+      "name": "আমার সংবাদ",
+      "homepage": "https://www.amarsangbad.com",
+      "feeds": ["https://www.amarsangbad.com/sitemaps/news-sitemap.xml", "homepage:https://www.amarsangbad.com/"],
+      "note": "Added 18 Dec 2026. News sitemap (headlines and times) plus homepage links as a backup: on 18 Dec its sitemap's newest story was 9 hours older than the homepage's.",
+      "enabled": true
+    },
+    {
+      "id": "ajkalerkhobor",
+      "name": "আজকালের খবর",
+      "homepage": "https://www.ajkalerkhobor.net",
+      "feeds": ["homepage:https://www.ajkalerkhobor.net/"],
+      "note": "Added 18 Dec 2026. No feed or sitemap (all 404), so the links on its homepage are read; homepage links must pass the date check.",
+      "enabled": true
+    },
+    {
+      "id": "kholakagoj",
+      "name": "খোলা কাগজ",
+      "homepage": "https://www.kholakagojbd.com",
+      "feeds": ["homepage:https://www.kholakagojbd.com/"],
+      "note": "Added 18 Dec 2026. Its sitemaps have no headlines or dates (one lists 26,000 links), so the links on its homepage are read; homepage links must pass the date check.",
+      "enabled": true
+    },
+    {
+      "id": "dailycampus",
+      "name": "দ্য ডেইলি ক্যাম্পাস",
+      "homepage": "https://thedailycampus.com",
+      "feeds": [],
+      "note": "Added 18 Dec 2026. Mostly education news, plus general news. Found automatically: its sitemap index has a news sitemap per day (thedailycampus.com/sitemap/news/<date>) without headlines, so headlines come from the article pages.",
       "enabled": true
     }
   ]
