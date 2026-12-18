@@ -111,7 +111,12 @@ TEXT_DATE_RE = re.compile(
     r"([0-9০-৯]{1,2})\s*(" + _MONTH_ALT + r")[,\s]+([0-9০-৯]{4})[,\s|]*(?:[^0-9০-৯<]{0,12})?"
     r"(?:([0-9০-৯]{1,2})\s*[:.]\s*([0-9০-৯]{2})\s*(am|pm|এএম|পিএম|এ\.এম|পি\.এম)?)?",
     re.I)
-PUBLISHED_LABEL_RE = re.compile(r"(প্রকাশ|প্রকাশিত|প্রকাশের সময়|Published)", re.I)
+# "December 17, 2026, 08:51 PM" (month first; UNB writes its dates like this), used only after a publish label
+MDY_DATE_RE = re.compile(
+    r"(" + _MONTH_ALT + r")\s+([0-9০-৯]{1,2})(?:st|nd|rd|th)?,?\s+([0-9০-৯]{4})[,\s|]*"
+    r"(?:([0-9০-৯]{1,2})\s*[:.]\s*([0-9০-৯]{2})\s*(am|pm|এএম|পিএম|এ\.এম|পি\.এম)?)?",
+    re.I)
+PUBLISHED_LABEL_RE = re.compile(r"(প্রকাশ|প্রকাশিত|প্রকাশের সময়|Published|Publish\b)", re.I)
 TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -123,9 +128,10 @@ def _text_date(page):
     text = html.unescape(TAG_RE.sub(" ", page))
     after = html.unescape(TAG_RE.sub(" ", page[h1:])) if h1 >= 0 else ""
 
-    def build(m):
+    def build(m, month_first=False):
         try:
-            day, mon, year = int(m.group(1).translate(BN_DIGITS)), MONTHS[m.group(2).lower()], int(m.group(3).translate(BN_DIGITS))
+            d, mo = (m.group(2), m.group(1)) if month_first else (m.group(1), m.group(2))
+            day, mon, year = int(d.translate(BN_DIGITS)), MONTHS[mo.lower()], int(m.group(3).translate(BN_DIGITS))
             hour = int(m.group(4).translate(BN_DIGITS)) if m.group(4) else 12
             minute = int(m.group(5).translate(BN_DIGITS)) if m.group(5) else 0
             half = (m.group(6) or "").lower().replace(".", "")
@@ -143,6 +149,9 @@ def _text_date(page):
         m = TEXT_DATE_RE.search(text, lab.end(), lab.end() + 80)
         if m and build(m):
             return build(m)
+        m = MDY_DATE_RE.search(text, lab.end(), lab.end() + 80)  # "Publish- December 17, 2026, 08:51 PM" (UNB)
+        if m and m.start() - lab.end() <= 5 and build(m, month_first=True):
+            return build(m, month_first=True)
     for m in TEXT_DATE_RE.finditer(after[:6000]):
         if m.group(4) and build(m):  # with a time: an article's own date line, not a stray date in the text
             return build(m)
