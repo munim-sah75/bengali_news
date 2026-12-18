@@ -812,9 +812,13 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         if b and "numbers_checked" not in c and age_h(c) <= 48:  # older ones are no longer in the feed
             c["numbers_checked"] = True
             if spelled_amounts(b.get("headline", "") + " " + b.get("summary", "")):
-                c["number_try"], m = 1, m + 1  # amounts written in words: written again, told to copy the digits
+                c["number_redo"], m = True, m + 1  # amounts written in words: written again, told to copy the digits
+        elif (b and c.get("number_try") == 2 and not c.get("number_rescued") and age_h(c) <= 48
+              and spelled_amounts(b.get("headline", "") + " " + b.get("summary", ""))):
+            # 18 Dec 2026 noon: the first clean-up gave these only one try and kept the old brief: one more try
+            c["number_try"], c["brief_failed"], c["number_rescued"], m = 1, 0, True, m + 1
     if m:
-        print(f"  {m} briefs with amounts written in words: written again by the AI (once)")
+        print(f"  {m} briefs with amounts written in words: written again by the AI")
 
     def eligible(c):
         imp = c.get("importance")
@@ -824,7 +828,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         old = c.get("brief") and (brief_outdated(c["brief"]) or (
             c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE) or (
             # a brief already shown whose headline matches no outlet headline: written again with feedback
-            c.get("off_topic_try") == 1 or c.get("number_try") == 1 or (
+            c.get("off_topic_try") == 1 or c.get("number_try") == 1 or c.get("number_redo") or (
                 not c.get("off_topic_once") and not c.get("off_topic_try")
                 and off_topic(c["brief"].get("headline", ""), [arts[u]["title"] for u in c["articles"]]))))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
@@ -927,7 +931,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                         f"It does not match the outlets' main point. The outlets' headlines: {outlet_heads}. "
                         "Write the headline about that main point, in plain factual words (who, what, where); "
                         "do not copy a question or a teaser.\n")
-            if clusters[cid].get("number_try") == 1:
+            if clusters[cid].get("number_try") == 1 or clusters[cid].get("number_redo"):
                 note += ("NOTE: your earlier brief for this story had numbers that are not in the excerpts. Copy every "
                          "number exactly as the excerpt writes it, in digits; never write numbers in words.\n")
             blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n{note}" + "\n---\n".join(parts))
@@ -968,11 +972,18 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 if c.get("number_try") == 1:
                     c["number_try"] = 2
                     c["brief_failed"] = max(c.get("brief_failed", 0), 2)  # wrong numbers twice: not shown
+                    old_b = c.get("brief") or {}
+                    if old_b and (spelled_amounts(old_b.get("headline", "") + " " + old_b.get("summary", ""))
+                                  or number_problems(old_b.get("headline", "") + " " + old_b.get("summary", ""),
+                                                     source_text)):
+                        c.pop("brief")  # the brief shown so far has doubtful numbers too: the story is taken out
                     number_dropped += 1
                 else:
                     c["number_try"] = 1  # written again next run, told to copy the numbers exactly
+                c.pop("number_redo", None)
                 continue
             c.pop("number_try", None)
+            c.pop("number_redo", None)
             outlet_titles = [arts[u]["title"] for u in picks[cid]]
             # the outlets' first sentences count too: a factual AI headline for a teaser-style outlet headline is fine
             leads = [x for x in (article_lead(pages.get(u)) for u in picks[cid]) if has_bangla(x)]
@@ -1099,14 +1110,44 @@ BN2EN = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 DATE_AFTER_RE = re.compile(r"^(?:ই|লা|রা|শে|তম)?\s*(?:জানুয়ারি|ফেব্রুয়ারি|মার্চ|এপ্রিল|মে|জুন|জুলাই|আগস্ট|সেপ্টেম্বর|"
                            r"অক্টোবর|নভেম্বর|ডিসেম্বর|বৈশাখ|জ্যৈষ্ঠ|আষাঢ়|শ্রাবণ|ভাদ্র|আশ্বিন|কার্তিক|অগ্রহায়ণ|পৌষ|মাঘ|ফাল্গুন|চৈত্র)")
 UNIT_VALUE = {"কোটি": 10**7, "লাখ": 10**5, "লক্ষ": 10**5, "হাজার": 1000}
-NUMBER_WORDS = set("""এক দুই তিন চার পাঁচ ছয় সাত আট নয় দশ এগারো বারো তেরো চৌদ্দ পনেরো ষোলো সতেরো আঠারো উনিশ বিশ
+NUMBER_LIST = ("""এক দুই তিন চার পাঁচ ছয় সাত আট নয় দশ এগারো বারো তেরো চৌদ্দ পনেরো ষোলো সতেরো আঠারো উনিশ বিশ
 একুশ বাইশ তেইশ চব্বিশ পঁচিশ ছাব্বিশ সাতাশ আঠাশ উনত্রিশ ত্রিশ একত্রিশ বত্রিশ তেত্রিশ চৌত্রিশ পঁয়ত্রিশ ছত্রিশ
 সাঁইত্রিশ আটত্রিশ উনচল্লিশ চল্লিশ একচল্লিশ বিয়াল্লিশ তেতাল্লিশ চুয়াল্লিশ পঁয়তাল্লিশ ছেচল্লিশ সাতচল্লিশ আটচল্লিশ
 উনপঞ্চাশ পঞ্চাশ একান্ন বায়ান্ন তিপ্পান্ন চুয়ান্ন পঞ্চান্ন ছাপ্পান্ন সাতান্ন আটান্ন উনষাট ষাট একষট্টি বাষট্টি
 তেষট্টি চৌষট্টি পঁয়ষট্টি ছেষট্টি সাতষট্টি আটষট্টি উনসত্তর সত্তর একাত্তর বাহাত্তর তিয়াত্তর চুয়াত্তর পঁচাত্তর ছিয়াত্তর
 সাতাত্তর আটাত্তর উনআশি আশি একাশি বিরাশি তিরাশি চুরাশি পঁচাশি ছিয়াশি সাতাশি অষ্টআশি উননব্বই নব্বই একানব্বই
 বিরানব্বই তিরানব্বই চুরানব্বই পঁচানব্বই ছিয়ানব্বই সাতানব্বই আটানব্বই নিরানব্বই""".split())
+NUMBER_WORDS = set(NUMBER_LIST)
+WORD_VALUE = {w: i for i, w in enumerate(NUMBER_LIST, 1)}
+WORD_VALUE.update({"দেড়": 1.5, "আড়াই": 2.5})
 HUNDRED_WORDS = {w + t for w in ("এক", "দুই", "তিন", "চার", "পাঁচ", "ছয়", "সাত", "আট", "নয়") for t in ("শ", "শো", "শত")}
+HUNDRED_VALUE = {h: WORD_VALUE[h.rstrip("শতো")] * 100 for h in HUNDRED_WORDS if h.rstrip("শতো") in WORD_VALUE}
+
+
+def word_amount_totals(text):
+    """Amounts an outlet writes in words or mixed ("সাত লাখ", "দেড় হাজার", "সাড়ে তিন কোটি", "চারশ বাহাত্তর"), as numbers,
+    so a brief that writes them in digits ("৭ লাখ") is not taken for a wrong number."""
+    totals, total, small, half, used = set(), 0, 0, 0, False
+    for w in re.findall(r"[\u0980-\u09FF০-৯0-9]+", text or "") + [""]:
+        stem = re.sub(r"(?:ের|এর|টি|টা|জন|য়|ে|র)$", "", w) if w not in WORD_VALUE else w
+        unit = next((u for u in ("কোটি", "লাখ", "লক্ষ", "হাজার") if w.startswith(u)), None)
+        if w == "সাড়ে":
+            half = 0.5
+        elif w in WORD_VALUE or stem in WORD_VALUE:
+            small, used = small + WORD_VALUE.get(w, WORD_VALUE.get(stem)) + half, True
+            half = 0
+        elif w in HUNDRED_VALUE or stem in HUNDRED_VALUE:
+            small, used = small + HUNDRED_VALUE.get(w, HUNDRED_VALUE.get(stem)), True
+        elif re.fullmatch(r"[০-৯0-9]+", w):
+            small += int(w.translate(BN2EN)) + half
+            half = 0
+        elif unit and small:
+            total, small = total + small * UNIT_VALUE[unit], 0
+        else:
+            if used and (total or small) >= 10:
+                totals.add(str(int(total + small)))
+            total, small, half, used = 0, 0, 0, False
+    return totals
 
 
 def amounts(text):
@@ -1127,7 +1168,8 @@ def amounts(text):
         if not joined and (total or pieces):
             found.append((total, pieces))
             total, pieces = 0, set()
-        value = int(num) * (UNIT_VALUE[unit.group(1)] if unit else 1)
+        half = 0.5 if unit and text[:m.start()].rstrip().endswith("সাড়ে") else 0  # "সাড়ে ৩ কোটি"
+        value = int((int(num) + half) * (UNIT_VALUE[unit.group(1)] if unit else 1))
         total += value
         if len(num) >= 2 and "," not in raw:
             pieces.add(num.lstrip("0") or "0")
@@ -1152,7 +1194,7 @@ def spelled_amounts(text):
 def number_problems(brief_text, source_text):
     """Numbers in a brief that the outlets' text does not have, and amounts the brief spells out in words that the
     outlets do not use. (18 Dec 2026: "১ লাখ ৯৭ হাজার ৪৭২" in Desh TV became "এক লাখ সাতান্ন হাজার" in a brief.)"""
-    known = set()
+    known = word_amount_totals(source_text)
     for total, pieces in amounts(source_text):
         known |= pieces | {str(total)}
     bad = []
