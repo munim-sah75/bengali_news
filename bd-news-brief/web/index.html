@@ -29,6 +29,21 @@
   .chip { flex: none; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 999px;
           padding: 6px 14px; font: inherit; font-size: 15px; cursor: pointer; }
   .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  /* আজকের খেলা: a smaller chip in its own colour, so it stands apart from the news categories */
+  :root { --khela: #c2570c; --khela-soft: #fff1e4; }
+  @media (prefers-color-scheme: dark) { :root { --khela: #f59e4b; --khela-soft: #33241a; } }
+  .chip.khela { font-size: 13px; padding: 4px 11px; background: var(--khela-soft); border-color: var(--khela); color: var(--khela); font-weight: 600; }
+  .chip.khela.on { background: var(--khela); border-color: var(--khela); color: #fff; }
+  .khela-card { border-color: var(--khela); }
+  .khela-card .hd { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .khela-card h2 { color: var(--khela); margin: 0; font-size: 19px; }
+  .khela-card .when { font-size: 13px; color: var(--muted); }
+  .khela-sport { font-size: 14px; font-weight: 700; color: var(--khela); margin: 14px 0 4px; }
+  .khela-row { display: grid; grid-template-columns: 92px 1fr; gap: 2px 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .khela-row .t { font-size: 14px; font-weight: 600; }
+  .khela-row .m { font-size: 16px; font-weight: 600; line-height: 1.4; }
+  .khela-row .d { grid-column: 2; font-size: 13px; color: var(--muted); }
+  .khela-none { font-size: 15px; color: var(--muted); margin: 10px 0 4px; }
   .sortbar { max-width: 640px; margin: 0 auto; padding: 0 16px 10px; display: flex; gap: 6px; align-items: center;
              font-size: 13px; color: var(--muted); }
   .sort { border: none; background: none; color: var(--muted); font: inherit; font-size: 14px; padding: 3px 10px;
@@ -111,14 +126,59 @@ const imageWatcher = new IntersectionObserver(entries => {
 }, {rootMargin: "200px"});
 function watchImage(img) { imageWatcher.observe(img); }
 
+// ---- আজকের খেলা: today's matches on TV, from the papers' daily lists (sports news stays under খেলা) ----
+const bdDate = iso => new Date(new Date(iso).getTime() + 6 * 3600000).toISOString().slice(0, 10);  // Bangladesh date
+function khelaCard() {
+  const k = data.ajker_khela || {items: []};
+  const card = el("article", {class: "card khela-card"});
+  const body = el("div", {class: "body"});
+  const hd = el("div", {class: "hd"});
+  let d = new Date((k.date || "") + "T12:00:00+06:00");
+  if (isNaN(d)) d = new Date(bdDate(data.generated_at) + "T12:00:00+06:00");
+  const months = ["জানুয়ারি","ফেব্রুয়ারি","মার্চ","এপ্রিল","মে","জুন","জুলাই","আগস্ট","সেপ্টেম্বর","অক্টোবর","নভেম্বর","ডিসেম্বর"];
+  hd.append(el("h2", {}, "টিভিতে আজকের খেলা"), el("span", {class: "when"}, bn(d.getUTCDate()) + " " + months[d.getUTCMonth()]));
+  body.append(hd);
+  if (!k.items || !k.items.length) {
+    body.append(el("p", {class: "khela-none"}, "আজকের খেলার তালিকা এখনো আসেনি। সাধারণত সকাল ৭–৯টার মধ্যে আসে।"));
+  } else {
+    const bySport = new Map();  // one group per sport, in the order sports first appear; times stay in list order
+    for (const it of k.items) { if (!bySport.has(it.sport)) bySport.set(it.sport, []); bySport.get(it.sport).push(it); }
+    for (const [sport, rows] of bySport) {
+      body.append(el("div", {class: "khela-sport"}, sport));
+      for (const it of rows) {
+      const row = el("div", {class: "khela-row"});
+      row.append(el("div", {class: "t"}, it.time), el("div", {class: "m"}, it.match));
+      const detail = [it.tournament, it.channels].filter(Boolean).join(" · ");
+      if (detail) row.append(el("div", {class: "d"}, detail));
+      body.append(row);
+      }
+    }
+  }
+  if (k.sources && k.sources.length) {
+    const src = el("div", {class: "src"}, (k.updated_at ? "হালনাগাদ " + ago(k.updated_at) + " · " : "") + "সূত্র: ");
+    k.sources.forEach((x, i) => {
+      if (i) src.append(" · ");
+      src.append(el("a", {href: x.url, target: "_blank", rel: "noopener"}, x.name + " ↗"));
+    });
+    body.append(src);
+  }
+  card.append(body);
+  return card;
+}
+
 function render() {
   const list = document.getElementById("list");
   list.replaceChildren();
+  if (current === "khela") { list.append(khelaCard()); return; }  // the schedule only; sports news is under খেলা
   const stories = data.stories.filter(s => current === "all" || s.category === current)
     .sort((a, b) => sortBy === "top" ? b.score - a.score
                                      : (b.published_at || "").localeCompare(a.published_at || ""));
   if (!stories.length) { list.append(el("div", {class: "empty"}, "এই বিভাগে এখন কোনো খবর নেই।")); return; }
-  for (const s of stories) {
+  stories.forEach(s => list.append(storyCard(s)));
+}
+
+function storyCard(s) {
+  {
     const card = el("article", {class: "card"});
     if (s.image && s.image.url) {
       const img = el("img", {class: "img", src: s.image.url, alt: s.image.caption || s.headline, loading: "lazy", referrerpolicy: "no-referrer"});
@@ -147,7 +207,7 @@ function render() {
     foot.append(arch, el("small", {}, "সংক্ষেপ: সারকথা"));
     body.append(foot);
     card.append(body);
-    list.append(card);
+    return card;
   }
 }
 
@@ -235,9 +295,9 @@ function openArchive(s) {
 function tabs() {
   const nav = document.getElementById("tabs");
   const used = new Set(data.stories.map(s => s.category));
-  const cats = [{id: "all", name: "সব খবর"}, ...data.categories.filter(c => used.has(c.id))];
+  const cats = [{id: "all", name: "সব খবর"}, {id: "khela", name: "আজকের খেলা"}, ...data.categories.filter(c => used.has(c.id))];
   nav.replaceChildren(...cats.map(c => {
-    const b = el("button", {class: "chip" + (c.id === current ? " on" : "")}, c.name);
+    const b = el("button", {class: "chip" + (c.id === "khela" ? " khela" : "") + (c.id === current ? " on" : "")}, c.name);
     b.onclick = () => { current = c.id; tabs(); render(); window.scrollTo({top: 0}); };
     return b;
   }));
