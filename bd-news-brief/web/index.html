@@ -295,7 +295,7 @@ function openArchive(s) {
 function tabs() {
   const nav = document.getElementById("tabs");
   const used = new Set(data.stories.map(s => s.category));
-  const cats = [{id: "all", name: "সব খবর"}, {id: "khela", name: "আজকের খেলা"}, ...data.categories.filter(c => used.has(c.id))];
+  const cats = [{id: "all", name: "সব খবর"}, ...data.categories.filter(c => used.has(c.id)), {id: "khela", name: "আজকের খেলা"}];
   nav.replaceChildren(...cats.map(c => {
     const b = el("button", {class: "chip" + (c.id === "khela" ? " khela" : "") + (c.id === current ? " on" : "")}, c.name);
     b.onclick = () => { current = c.id; tabs(); render(); window.scrollTo({top: 0}); };
