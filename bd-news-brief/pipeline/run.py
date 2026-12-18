@@ -1783,6 +1783,27 @@ def build_output(state, sources_by_id, now):
     }
 
 
+PAST_DAYS = 7  # past.json: briefs of the last 7 days, for search in the app (downloaded only when searching)
+
+
+def update_past(state, out, now):
+    """Keeps every brief shown in the last PAST_DAYS days (in state, so nothing is lost if a download fails) and
+    returns them for past.json, newest first. Added 19 Dec 2026 for search in app 0.0.5: stories that have left
+    the 600-story feed can still be found."""
+    past = state.setdefault("past", {})
+    for s_ in out["stories"]:
+        past[s_["id"]] = {
+            "id": s_["id"], "headline": s_["headline"], "summary": s_["summary"], "category": s_["category"],
+            "category_name": s_["category_name"], "coverage": s_["coverage"], "published_at": s_["published_at"],
+            "updated_at": s_["updated_at"], "image": s_.get("image"),
+            "sources": [{"name": x["name"], "url": x["url"]} for x in s_["sources"]]}
+    cutoff = now - timedelta(days=PAST_DAYS)
+    for k in [k for k, v in past.items() if parse_iso(v["published_at"]) < cutoff]:
+        del past[k]
+    stories = sorted(past.values(), key=lambda v: v["published_at"], reverse=True)
+    return {"version": 1, "generated_at": iso(now), "days": PAST_DAYS, "count": len(stories), "stories": stories}
+
+
 def ajker_khela_output(state, now):
     """The TV sports schedule for the app: today's list; until it arrives, yesterday's (its matches after midnight
     are still to come), but only until noon (KHELA_KEEP_UNTIL). "date" is the day the list is for."""
@@ -1943,6 +1964,10 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "news.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    past = update_past(state, out, now)
+    with open(os.path.join(args.out, "past.json"), "w", encoding="utf-8") as f:
+        json.dump(past, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"  past.json: {past['count']} briefs of the last {PAST_DAYS} days (for search in the app)")
     with open(os.path.join(args.out, "state.json"), "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
     report["source_health"] = []
