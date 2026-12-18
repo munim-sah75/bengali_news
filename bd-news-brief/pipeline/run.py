@@ -734,7 +734,9 @@ Each STORY has excerpts from one to three news portals reporting the same event.
 - Numbers: copy every number, amount, price and figure exactly as the excerpt writes it, in digits (e.g.
   "২ লাখ ৬ হাজার ৮০৩ টাকা"). Never write a number in words, and never round, add up or convert numbers.
 - category: one of {cats}
-- skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery).
+- skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery), or if
+  the excerpts give no actual news at all (only a headline, a section or topic page, a list of links). Never write
+  about the excerpt itself ("no details were reported") and never tell readers to visit a website; skip instead.
 Write everything in Bangla script (names of foreign people and places may stay as commonly written in Bangla news)."""
 
 
@@ -809,6 +811,13 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     def age_h(c):
         return (now - first_time(c)).total_seconds() / 3600
 
+    # 19 Dec 2026: briefs that only talk about the page ("no details reported, visit the website") are taken out
+    junk = [c for c in clusters.values() if c.get("brief") and meta_summary(c["brief"].get("summary", ""))]
+    for c in junk:
+        c.pop("brief")
+        c["brief_failed"] = max(c.get("brief_failed", 0), 1)  # one more try (a real article may have joined)
+    if junk:
+        print(f"  {len(junk)} shown briefs had no actual news (the AI wrote about the page itself): taken out")
     # 18 Dec 2026: briefs shown in the last 2 days with amounts written in words (often wrong): written again once
     m = 0
     for c in clusters.values():
@@ -886,7 +895,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
-    done = off_topic_n = fallback_n = kept_n = text_ok_n = number_n = number_dropped = 0
+    done = off_topic_n = fallback_n = kept_n = text_ok_n = number_n = number_dropped = meta_n = 0
     number_eg = []
     off_topic_eg, fallback_eg = [], []
     by_helper = {}
@@ -960,6 +969,13 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 continue
             summary = clean_summary(r.get("summary", ""))
             headline = (r.get("headline") or "").strip().strip("।")
+            if meta_summary(summary):
+                # the AI found no news in it (a section page, an empty live page): not shown; tried once more later
+                # (a real article may join the story), then given up like any failed brief
+                c["brief_failed"] = c.get("brief_failed", 0) + 1
+                c.pop("brief", None)
+                meta_n += 1
+                continue
             if not has_bangla(summary) or len(summary) < 40:
                 c["brief_failed"] = c.get("brief_failed", 0) + 1
                 continue
@@ -1045,6 +1061,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     if fallback_n:
         print(f"  {fallback_n} briefs still off the point on the 2nd try: the outlet's own headline is used"
               + "".join(f"\n    e.g. {eg}" for eg in fallback_eg))
+    if meta_n:
+        print(f"  {meta_n} stories had no actual news (the AI wrote about the page itself): not shown")
     if number_n:
         print(f"  {number_n} briefs had numbers that are not in the outlets' text"
               + (f" ({number_dropped} for the 2nd time: not shown)" if number_dropped else "")
@@ -1248,6 +1266,16 @@ def redo_quoted_fallbacks(state):
             n += 1
     if n:
         print(f"  {n} briefs showing an outlet's own headline: written again by the AI (once)")
+
+
+# A brief that talks about the excerpt instead of the news ("বিস্তারিত কোনো তথ্য উল্লেখ করা হয়নি… ওয়েবসাইট ভিজিট
+# করতে বলা হয়েছে", 19 Dec 2026, from bdnews24 section pages): two or more of these signs = not news, never shown.
+META_SIGNS = [re.compile(p) for p in (r"উল্লেখ\s*(?:করা\s*)?(?:হয়নি|নেই)", r"ভিজিট", r"ওয়েবসাইট|পোর্টাল",
+                                      r"কোনো\s*(?:তথ্য|বিবরণ|সুনির্দিষ্ট)", r"ডটকমে", r"সংবাদ পরিবেশন করা হয়েছে")]
+
+
+def meta_summary(text):
+    return sum(1 for r in META_SIGNS if r.search(text or "")) >= 2
 
 
 def clean_summary(s):
@@ -1592,6 +1620,94 @@ def pick_image(state, c, sources_by_id, fit=None, stand_ins=frozenset()):
     return (ordered[0] if ordered else None), None
 
 
+# ---------------------------------------------------------------- আজকের খেলা (today's matches on TV)
+# Added 19 Dec 2026. Papers post a daily "টিভিতে আজকের খেলা" list (Jugantor, Daily Star Bangla, Bangla Tribune,
+# Rising BD ...). One AI call turns today's lists into one clean schedule (sport, tournament, match, time, channels),
+# rebuilt at most once per slot (KHELA_SLOTS). The lists still get their normal briefs in the feed as well.
+KHELA_TITLE_RE = re.compile(r"আজকের\s*খেলা")
+KHELA_SLOTS = (7, 11, 15, 19, 23)  # Bangladesh hours: every 4 hours from 7 AM until midnight
+KHELA_KEEP_UNTIL = 12  # a day's list stays on show until the next day's list arrives, but not past noon the next day
+KHELA_SYSTEM = """You turn Bangladeshi newspapers' daily "টিভিতে আজকের খেলা" lists into one clean list for a news app.
+Today is {today} (Bangladesh time). The excerpts are today's lists from one to three outlets.
+Return every match shown on TV or online today, once each (the same match from different outlets is one item):
+- sport: the sport in Bangla, e.g. ক্রিকেট, ফুটবল, টেনিস
+- tournament: the competition as the excerpt writes it (empty if none)
+- match: the teams or event as the excerpt writes it, e.g. "বাংলাদেশ–দক্ষিণ আফ্রিকা"
+- time: the start time exactly as the excerpt writes it, in Bangla digits, e.g. "বিকেল ৫টা ৩০ মি." or "রাত ২টা"
+- channels: the TV channels and streaming apps exactly as written, e.g. "টি স্পোর্টস, নাগরিক"
+Use ONLY what the excerpts say; never add a match, time or channel, and never change a time. If outlets disagree on
+a time or channel, use what most of them say. Order the items by start time through the day; matches after midnight
+("রাত ১টা", "রাত ২টা") come last. Write everything in Bangla script."""
+
+
+def is_khela_list(title):
+    return bool(KHELA_TITLE_RE.search(title or ""))
+
+
+def update_ajker_khela(state, ai, backup, now, sources_by_id):
+    """Builds today's TV sports schedule from the outlets' lists, at most once per slot (KHELA_SLOTS); while no
+    list has come yet, tried again each run as soon as one arrives."""
+    bd = now.astimezone(BD_TZ)
+    slots = [h for h in KHELA_SLOTS if bd.hour >= h]
+    if not slots:
+        return
+    today, key = bd.date().isoformat(), f"{bd.date().isoformat()} {slots[-1]}"
+    arts, rec = state["articles"], state.get("ajker_khela") or {}
+    lists = sorted((u for u, a in arts.items() if is_khela_list(a.get("title"))
+                    and parse_iso(a["published"]).astimezone(BD_TZ).date() == bd.date()),
+                   key=lambda u: arts[u]["published"], reverse=True)
+    if rec.get("date") == today and rec.get("slot") == key and rec.get("lists") == lists:
+        return  # done for this slot, and no new list since
+    if not lists:
+        return  # no list yet today: yesterday's stays on show (late-night matches) until ajker_khela_output drops it
+    picked, outlets = [], set()
+    for u in lists:  # one list per outlet, newest first, at most 3
+        if arts[u]["source"] not in outlets and len(picked) < 3:
+            picked.append(u)
+            outlets.add(arts[u]["source"])
+    pages = fetch_pages(picked)
+    parts, source_text = [], ""
+    for u in picked:
+        ex = pages.get(u) or {}
+        body = (ex.get("text") or ex.get("description") or "").strip()[:3500]
+        if not body:
+            continue
+        name = sources_by_id.get(arts[u]["source"], {}).get("name", arts[u]["source"])
+        parts.append(f"Outlet: {name}\nHeadline: {arts[u]['title']}\nText:\n{body}")
+        source_text += " " + arts[u]["title"] + " " + body
+    if not parts:
+        print("  আজকের খেলা: today's lists could not be read yet; tried again next run")
+        return
+    client = pick_ai(ai, backup)
+    if client is None:
+        return
+    schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+        "sport": {"type": "STRING"}, "tournament": {"type": "STRING"}, "match": {"type": "STRING"},
+        "time": {"type": "STRING"}, "channels": {"type": "STRING"}},
+        "required": ["sport", "tournament", "match", "time", "channels"]}}
+    raw = client.json(KHELA_SYSTEM.format(today=bd_time(now).rsplit(",", 1)[0]), "\n\n---\n\n".join(parts), schema,
+                      temperature=0.1)
+    if not isinstance(raw, list):
+        print("  আজকের খেলা: the AI gave no answer; tried again next run")
+        return
+    items, dropped = [], 0
+    for r in raw:
+        item = {k: " ".join(str(r.get(k) or "").split())[:120] for k in ("sport", "tournament", "match", "time", "channels")}
+        if not (has_bangla(item["match"]) and item["time"]):
+            dropped += 1
+            continue
+        if number_problems(item["match"] + " " + item["time"], source_text):
+            dropped += 1  # a time or number that is not in the outlets' lists: left out rather than shown wrong
+            continue
+        items.append(item)
+    state["ajker_khela"] = {
+        "date": today, "slot": key, "lists": lists, "items": items, "updated_at": iso(now),
+        "sources": [{"name": sources_by_id.get(arts[u]["source"], {}).get("name", arts[u]["source"]),
+                     "url": arts[u].get("link") or u} for u in picked]}
+    print(f"  আজকের খেলা: {len(items)} matches from {len(picked)} outlets' lists"
+          + (f" ({dropped} left out: no match name or time, or a number not in the lists)" if dropped else ""))
+
+
 def build_output(state, sources_by_id, now):
     arts, stories = state["articles"], []
     idx = textsim.Index([a["title"] for a in arts.values()])
@@ -1663,7 +1779,19 @@ def build_output(state, sources_by_id, now):
         "categories": [{"id": k, "name": v} for k, v in config.CATEGORIES],
         "count": len(kept),
         "stories": kept,
+        "ajker_khela": ajker_khela_output(state, now),
     }
+
+
+def ajker_khela_output(state, now):
+    """The TV sports schedule for the app: today's list; until it arrives, yesterday's (its matches after midnight
+    are still to come), but only until noon (KHELA_KEEP_UNTIL). "date" is the day the list is for."""
+    rec = state.get("ajker_khela") or {}
+    bd = now.astimezone(BD_TZ)
+    today, yesterday = bd.date().isoformat(), (bd - timedelta(days=1)).date().isoformat()
+    if rec.get("items") and (rec.get("date") == today or (rec.get("date") == yesterday and bd.hour < KHELA_KEEP_UNTIL)):
+        return {k: rec.get(k) for k in ("date", "updated_at", "items", "sources")}
+    return {"date": today, "updated_at": None, "items": [], "sources": []}
 
 
 def feed_report(state, stories, kept, now, top=()):
@@ -1791,6 +1919,7 @@ def main():
     run_editor(state, ai, backup)
     print(f"4) AI briefs {took()}")
     write_briefs(state, ai, sources_by_id, now, backup)
+    update_ajker_khela(state, ai, backup, now, sources_by_id)
     verify_images(state)
     backfill_images(state, now)
     agree_photos(state, sources_by_id)

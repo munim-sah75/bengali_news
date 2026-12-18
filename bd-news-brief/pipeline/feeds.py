@@ -233,13 +233,24 @@ def homepage_items(home):
     return items[:150]
 
 
+def _newsy(url):
+    """A sitemap or feed meant for news: "news" in its PATH. The site's name does not count: on bdnews24.com,
+    jagonews24.com, deeptonews.com and the like every link contains "news" (19 Dec 2026: bdnews24's index sitemap
+    then gave its list of SECTION pages, which turned into empty "stories")."""
+    return "news" in urllib.parse.urlsplit(url).path.lower()
+
+
+NOT_NEWS_LIST_RE = re.compile(r"section|static|categor|tag|topic|author|page|video|photo|gallery|comment", re.I)
+
+
 def read_feed(url, depth=0):
     """Read one feed URL; follows a sitemap index one level down to its news/latest children."""
     if url.startswith(HOMEPAGE):
         return homepage_items(url[len(HOMEPAGE):])
     items, children = parse_feed(net.get(url))
     if children and depth == 0:
-        newsy = [c for c in children if "news" in c[0].lower()]
+        children = [c for c in children if not NOT_NEWS_LIST_RE.search(urllib.parse.urlsplit(c[0]).path)]
+        newsy = [c for c in children if _newsy(c[0])]
         if not newsy:
             children.sort(key=lambda c: c[1].timestamp() if c[1] else 0, reverse=True)
             newsy = children[:2]
@@ -263,7 +274,7 @@ def discover(source):
         notes.append(f"robots.txt HTTP {status}")
     robots = robots or ""
     sitemaps = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", robots)
-    candidates += [s for s in sitemaps if "news" in s.lower()]
+    candidates += [s for s in sitemaps if _newsy(s)]
 
     status, page = net.fetch(home + "/")
     if status != 200:
@@ -271,11 +282,11 @@ def discover(source):
     page = page or ""
     for tag in RSS_LINK_RE.findall(page):
         m = HREF_RE.search(tag)
-        if m:
+        if m and "comment" not in m.group(1).lower():  # never a comments feed (WordPress sites list one)
             candidates.append(urllib.parse.urljoin(home + "/", html.unescape(m.group(1))))
 
     candidates += [root + path for path in COMMON_PATHS]
-    candidates += [s for s in sitemaps if "news" not in s.lower()]
+    candidates += [s for s in sitemaps if not _newsy(s)]
 
     found, seen, recent = [], set(), 0
     for url in candidates:
