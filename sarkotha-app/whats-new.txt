@@ -1,4 +1,4 @@
-• Share a story as a picture card: photo, headline, one-line summary, source and date, with the Sarkotha logo. Save it to your gallery or send it to any app. The summary line can be turned off.
-• Swipe right anywhere on a story to open the menu.
-• Tapping the photo no longer opens the website by mistake while swiping. Tap the small photo credit on the photo to open the source.
-• New Personalisation section in Settings: pick a colour (green, red, blue or yellow) along with Light or Dark theme.
+• আজকের খেলা: a new orange item in the menu. Today's matches on TV in one place, grouped by sport, with start time and channel. Updated five times a day, from 7 AM to 11 PM.
+• Search: find news by name, place or topic, in the current news and the last 7 days. Open it from the menu or the new search button at the top.
+• Archive: the new আর্কাইভ button under each story saves a permanent copy of the original article on the Internet Archive, or opens earlier saved copies. Useful when you cite a news report.
+• A fifth app colour: purple (বেগুনি), in Settings → কাস্টমাইজেশন.
