@@ -727,6 +727,8 @@ Each STORY has excerpts from one to three news portals reporting the same event.
   আগামীকাল or "this morning" in an excerpt count from that outlet's publish date, not from today. Readers see the
   brief for a day or more, so never write আজ, গতকাল, আগামীকাল, পরশু or similar in the headline or summary: name the
   weekday and date instead, e.g. "বৃহস্পতিবার (১০ ডিসেম্বর)". If an excerpt's weekday and date disagree, trust the date.
+- Numbers: copy every number, amount, price and figure exactly as the excerpt writes it, in digits (e.g.
+  "২ লাখ ৬ হাজার ৮০৩ টাকা"). Never write a number in words, and never round, add up or convert numbers.
 - category: one of {cats}
 - skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery).
 Write everything in Bangla script (names of foreign people and places may stay as commonly written in Bangla news)."""
@@ -803,6 +805,17 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     def age_h(c):
         return (now - first_time(c)).total_seconds() / 3600
 
+    # 18 Dec 2026: briefs shown in the last 2 days with amounts written in words (often wrong): written again once
+    m = 0
+    for c in clusters.values():
+        b = c.get("brief") or {}
+        if b and "numbers_checked" not in c and age_h(c) <= 48:  # older ones are no longer in the feed
+            c["numbers_checked"] = True
+            if spelled_amounts(b.get("headline", "") + " " + b.get("summary", "")):
+                c["number_try"], m = 1, m + 1  # amounts written in words: written again, told to copy the digits
+    if m:
+        print(f"  {m} briefs with amounts written in words: written again by the AI (once)")
+
     def eligible(c):
         imp = c.get("importance")
         if imp is not None and imp < 7 and age_h(c) > config.FRESH_HOURS and not c.get("brief"):
@@ -811,7 +824,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         old = c.get("brief") and (brief_outdated(c["brief"]) or (
             c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE) or (
             # a brief already shown whose headline matches no outlet headline: written again with feedback
-            c.get("off_topic_try") == 1 or (
+            c.get("off_topic_try") == 1 or c.get("number_try") == 1 or (
                 not c.get("off_topic_once") and not c.get("off_topic_try")
                 and off_topic(c["brief"].get("headline", ""), [arts[u]["title"] for u in c["articles"]]))))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
@@ -865,7 +878,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     }, "required": ["id", "headline", "summary", "category", "skip"]}}
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
-    done = off_topic_n = fallback_n = kept_n = text_ok_n = 0
+    done = off_topic_n = fallback_n = kept_n = text_ok_n = number_n = number_dropped = 0
+    number_eg = []
     off_topic_eg, fallback_eg = [], []
     by_helper = {}
     pos, announced = 0, False
@@ -913,6 +927,9 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                         f"It does not match the outlets' main point. The outlets' headlines: {outlet_heads}. "
                         "Write the headline about that main point, in plain factual words (who, what, where); "
                         "do not copy a question or a teaser.\n")
+            if clusters[cid].get("number_try") == 1:
+                note += ("NOTE: your earlier brief for this story had numbers that are not in the excerpts. Copy every "
+                         "number exactly as the excerpt writes it, in digits; never write numbers in words.\n")
             blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n{note}" + "\n---\n".join(parts))
         if not blocks:
             continue
@@ -940,6 +957,22 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 continue
             if not has_bangla(headline):
                 headline = titles_of(state, c, 1)[0]
+            source_text = " ".join(arts[u]["title"] + " " + ((pages.get(u) or {}).get("text") or "") + " "
+                                   + ((pages.get(u) or {}).get("description") or "") for u in picks[cid])
+            bad = number_problems(headline + " " + summary, source_text)
+            # small numbers (up to 99) on the 2nd try are let through: an outlet may write them in words
+            if bad and not (c.get("number_try") == 1 and all(x.isdigit() and int(x) < 100 for x in bad)):
+                number_n += 1
+                if len(number_eg) < 2:
+                    number_eg.append(f"{headline[:45]} | {', '.join(bad[:3])}")
+                if c.get("number_try") == 1:
+                    c["number_try"] = 2
+                    c["brief_failed"] = max(c.get("brief_failed", 0), 2)  # wrong numbers twice: not shown
+                    number_dropped += 1
+                else:
+                    c["number_try"] = 1  # written again next run, told to copy the numbers exactly
+                continue
+            c.pop("number_try", None)
             outlet_titles = [arts[u]["title"] for u in picks[cid]]
             # the outlets' first sentences count too: a factual AI headline for a teaser-style outlet headline is fine
             leads = [x for x in (article_lead(pages.get(u)) for u in picks[cid]) if has_bangla(x)]
@@ -974,6 +1007,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 c.pop("off_topic_prev", None)
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
+            c["numbers_checked"] = True
             c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
                           "by": r_["tag"]}
             if client is not ai:
@@ -996,6 +1030,10 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     if fallback_n:
         print(f"  {fallback_n} briefs still off the point on the 2nd try: the outlet's own headline is used"
               + "".join(f"\n    e.g. {eg}" for eg in fallback_eg))
+    if number_n:
+        print(f"  {number_n} briefs had numbers that are not in the outlets' text"
+              + (f" ({number_dropped} for the 2nd time: not shown)" if number_dropped else "")
+              + ("; the others are written again next run" if number_n > number_dropped else "") + "".join(f"\n    e.g. {eg}" for eg in number_eg))
     if text_ok_n:
         print(f"  {text_ok_n} briefs off the outlets' headlines on the 2nd try, but matching their articles' opening:"
               " the AI's headline is kept")
@@ -1055,6 +1093,73 @@ def article_lead(ex):
     emotional or teaser headline leaves out ("নানাবাড়িতে বেড়াতে গিয়ে লাশ হয়ে ফিরল তাহসিন" → "চাঁদপুরের কচুয়ায়…")."""
     body = ((ex or {}).get("text") or (ex or {}).get("description") or "").strip()
     return re.split(r"[।\n]", body, maxsplit=1)[0][:250] if body else ""
+
+
+BN2EN = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+DATE_AFTER_RE = re.compile(r"^(?:ই|লা|রা|শে|তম)?\s*(?:জানুয়ারি|ফেব্রুয়ারি|মার্চ|এপ্রিল|মে|জুন|জুলাই|আগস্ট|সেপ্টেম্বর|"
+                           r"অক্টোবর|নভেম্বর|ডিসেম্বর|বৈশাখ|জ্যৈষ্ঠ|আষাঢ়|শ্রাবণ|ভাদ্র|আশ্বিন|কার্তিক|অগ্রহায়ণ|পৌষ|মাঘ|ফাল্গুন|চৈত্র)")
+UNIT_VALUE = {"কোটি": 10**7, "লাখ": 10**5, "লক্ষ": 10**5, "হাজার": 1000}
+NUMBER_WORDS = set("""এক দুই তিন চার পাঁচ ছয় সাত আট নয় দশ এগারো বারো তেরো চৌদ্দ পনেরো ষোলো সতেরো আঠারো উনিশ বিশ
+একুশ বাইশ তেইশ চব্বিশ পঁচিশ ছাব্বিশ সাতাশ আঠাশ উনত্রিশ ত্রিশ একত্রিশ বত্রিশ তেত্রিশ চৌত্রিশ পঁয়ত্রিশ ছত্রিশ
+সাঁইত্রিশ আটত্রিশ উনচল্লিশ চল্লিশ একচল্লিশ বিয়াল্লিশ তেতাল্লিশ চুয়াল্লিশ পঁয়তাল্লিশ ছেচল্লিশ সাতচল্লিশ আটচল্লিশ
+উনপঞ্চাশ পঞ্চাশ একান্ন বায়ান্ন তিপ্পান্ন চুয়ান্ন পঞ্চান্ন ছাপ্পান্ন সাতান্ন আটান্ন উনষাট ষাট একষট্টি বাষট্টি
+তেষট্টি চৌষট্টি পঁয়ষট্টি ছেষট্টি সাতষট্টি আটষট্টি উনসত্তর সত্তর একাত্তর বাহাত্তর তিয়াত্তর চুয়াত্তর পঁচাত্তর ছিয়াত্তর
+সাতাত্তর আটাত্তর উনআশি আশি একাশি বিরাশি তিরাশি চুরাশি পঁচাশি ছিয়াশি সাতাশি অষ্টআশি উননব্বই নব্বই একানব্বই
+বিরানব্বই তিরানব্বই চুরানব্বই পঁচানব্বই ছিয়ানব্বই সাতানব্বই আটানব্বই নিরানব্বই""".split())
+HUNDRED_WORDS = {w + t for w in ("এক", "দুই", "তিন", "চার", "পাঁচ", "ছয়", "সাত", "আট", "নয়") for t in ("শ", "শো", "শত")}
+
+
+def amounts(text):
+    """Numbers in a text, written in digits (Bangla or English). Each is (total, pieces): "১ লাখ ৯৭ হাজার ৪৭২" is
+    (197472, {"97", "472"}); "১,৯৭,৪৭২" is (197472, set()). A date's day and a year 1971-2099 are left out,
+    and so are one-digit pieces."""
+    text = text or ""
+    found, total, pieces, last = [], 0, set(), -10
+    for m in re.finditer(r"[০-৯0-9][০-৯0-9,]*", text):
+        raw = m.group().rstrip(",")
+        num = raw.translate(BN2EN).replace(",", "")
+        after = text[m.start() + len(raw):]
+        unit = re.match(r"\s*(কোটি|লাখ|লক্ষ|হাজার)", after)
+        if not (unit or len(num) >= 2) or DATE_AFTER_RE.match(after) or (
+                len(num) == 4 and 1971 <= int(num) <= 2099 and not unit):
+            continue
+        joined = m.start() - last <= 2  # "১ লাখ ৯৭ হাজার": the next piece right after the unit word
+        if not joined and (total or pieces):
+            found.append((total, pieces))
+            total, pieces = 0, set()
+        value = int(num) * (UNIT_VALUE[unit.group(1)] if unit else 1)
+        total += value
+        if len(num) >= 2 and "," not in raw:
+            pieces.add(num.lstrip("0") or "0")
+        last = m.start() + len(raw) + (unit.end() if unit else 0)
+    if total or pieces:
+        found.append((total, pieces))
+    return found
+
+
+def spelled_amounts(text):
+    """Amounts written in words ("এক লাখ সাতান্ন হাজার", "চারশ বাহাত্তর টাকা"): a number word followed by a unit
+    or another number word. "এক" alone ("এক নারী") is not an amount."""
+    words = re.findall(r"[\u0980-\u09FF]+", text or "")
+    found = []
+    for a, b in zip(words, words[1:]):
+        if (a in NUMBER_WORDS or a in HUNDRED_WORDS) and (
+                b in UNIT_VALUE or b in NUMBER_WORDS or b in HUNDRED_WORDS or b.startswith(("লাখ", "হাজার", "কোটি"))):
+            found.append(f"{a} {b}")
+    return found
+
+
+def number_problems(brief_text, source_text):
+    """Numbers in a brief that the outlets' text does not have, and amounts the brief spells out in words that the
+    outlets do not use. (18 Dec 2026: "১ লাখ ৯৭ হাজার ৪৭২" in Desh TV became "এক লাখ সাতান্ন হাজার" in a brief.)"""
+    known = set()
+    for total, pieces in amounts(source_text):
+        known |= pieces | {str(total)}
+    bad = []
+    for total, pieces in amounts(brief_text):
+        if str(total) not in known and not (pieces and pieces <= known):
+            bad.append(str(total))
+    return bad + [p for p in spelled_amounts(brief_text) if p not in (source_text or "")]
 
 
 def article_opening(ex, n=600):
