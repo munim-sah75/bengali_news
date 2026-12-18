@@ -46,7 +46,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -91,7 +93,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -203,6 +208,9 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showWhatsNew by rememberSaveable { mutableStateOf(false) }
     var sharing by remember { mutableStateOf<Story?>(null) } // the story whose share card is open
+    var archiving by remember { mutableStateOf<Story?>(null) } // the story whose archive choices are open
+    var showSearch by rememberSaveable { mutableStateOf(false) }
+    var viewing by remember { mutableStateOf<Story?>(null) }   // a story opened from the search results
     val scope = rememberCoroutineScope()
 
     val usedCategories = remember(feed) {
@@ -286,6 +294,11 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                         showSettings = true
                         scope.launch { drawerState.close() }
                     },
+                    khelaCount = feed?.khela?.items?.size ?: 0,
+                    onSearch = {
+                        showSearch = true
+                        scope.launch { drawerState.close() }
+                    },
                 )
             }
         },
@@ -328,6 +341,7 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         when {
             feed == null && state.refreshing -> CircularProgressIndicator(Modifier.align(Alignment.Center))
             feed == null -> RetryBox(vm::refresh)
+            state.category == KHELA -> KhelaScreen(feed?.khela, onOpen = { url -> openUrl(context, url) })
             else -> VerticalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
@@ -342,6 +356,7 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                         s = story,
                         onOpen = { url -> openUrl(context, url) },
                         onShare = { sharing = story },
+                        onArchive = { archiving = story },
                     )
                 } else {
                     EndPage(empty = stories.isEmpty())
@@ -364,6 +379,8 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                     Pill(bn(shown) + " / " + bn(stories.size))
                     Spacer(Modifier.weight(1f))
                 }
+                RoundButton(Icons.Filled.Search, "খুঁজুন") { showSearch = true }
+                Spacer(Modifier.width(10.dp))
                 RoundButton(Icons.Filled.Refresh, "রিফ্রেশ", enabled = !state.refreshing) { vm.refresh() }
             }
             val newVersion = state.newVersion
@@ -420,12 +437,42 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         )
     }
 
+    if (showSearch) {
+        BackHandler(enabled = viewing == null) { showSearch = false }
+        LaunchedEffect(Unit) { vm.loadPast() }
+        SearchScreen(
+            current = feed?.stories ?: emptyList(),
+            past = state.past,
+            loading = state.pastLoading,
+            onOpenStory = { viewing = it },
+            onClose = { showSearch = false },
+        )
+    }
+    viewing?.let { story ->
+        BackHandler { viewing = null }
+        Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxSize()) {
+                StoryPage(
+                    s = story,
+                    onOpen = { url -> openUrl(context, url) },
+                    onShare = { sharing = story },
+                    onArchive = { archiving = story },
+                )
+                Box(Modifier.statusBarsPadding().padding(horizontal = 14.dp, vertical = 8.dp)) {
+                    RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "ফিরে যান") { viewing = null }
+                }
+            }
+        }
+    }
     sharing?.let { story ->
         ShareCardDialog(
             s = story,
             onTextShare = { shareStory(context, story); sharing = null },
             onClose = { sharing = null },
         )
+    }
+    archiving?.let { story ->
+        ArchiveDialog(s = story, onClose = { archiving = null })
     }
 
     if (showSettings) {
@@ -444,7 +491,7 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
+private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit, onArchive: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -609,6 +656,23 @@ private fun StoryPage(s: Story, onOpen: (String) -> Unit, onShare: () -> Unit) {
                     }
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (s.sources.isNotEmpty()) {
+                        Surface(
+                            color = Color.Transparent,
+                            shape = RoundedCornerShape(50),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, colors.surfaceVariant),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable(onClick = onArchive),
+                        ) {
+                            Text(
+                                "আর্কাইভ",
+                                style = type.labelMedium,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                     Spacer(Modifier.weight(1f)) // the photo credit is shown on the photo itself
                     Text(
                         "সংক্ষেপ: সারকথা",
@@ -668,6 +732,8 @@ private fun MenuList(
     onCategory: (String) -> Unit,
     onSort: (Boolean) -> Unit,
     onSettings: () -> Unit,
+    khelaCount: Int,
+    onSearch: () -> Unit,
 ) {
     val type = MaterialTheme.typography
     val colors = MaterialTheme.colorScheme
@@ -700,6 +766,13 @@ private fun MenuList(
             Spacer(Modifier.weight(1f))
             AppLogo(44)
         }
+        NavigationDrawerItem(
+            icon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            label = { Text("খবর খুঁজুন", fontSize = 16.sp) },
+            selected = false,
+            onClick = onSearch,
+        )
+        HorizontalDivider(Modifier.padding(vertical = 10.dp), color = colors.surfaceVariant)
         SectionTitle("সাজানো")
         MenuRow("সর্বশেষ খবর আগে", sortLatest, null) { onSort(true) }
         MenuRow("গুরুত্বপূর্ণ খবর আগে", !sortLatest, null) { onSort(false) }
@@ -709,6 +782,7 @@ private fun MenuList(
         categories.forEach { c ->
             MenuRow(c.name, c.id == selected, counts[c.id] ?: 0) { onCategory(c.id) }
         }
+        KhelaMenuRow(selected == KHELA, khelaCount) { onCategory(KHELA) }
         if (generatedAt > 0L) {
             Text(
                 "হালনাগাদ " + timeAgo(generatedAt) + " · সংস্করণ " + bnVersion(BuildConfig.VERSION_NAME),
@@ -976,6 +1050,7 @@ private fun SettingsScreen(
 }
 
 /** Customisation: theme (phone / light / dark) and the app colour. Opened from Settings. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomizeScreen(
     themeMode: Int,
@@ -1027,8 +1102,8 @@ private fun CustomizeScreen(
             }
 
             SettingsCard("রং") {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
                 ) {
                     ACCENTS.forEach { a ->
@@ -1202,5 +1277,380 @@ private fun FeedbackScreen(
                 modifier = Modifier.padding(horizontal = 24.dp),
             )
         }
+    }
+}
+
+// ------------------------------------------------------------ আজকের খেলা (today's matches on TV), added in 0.0.5
+
+private val BN_MONTHS = listOf(
+    "জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর",
+)
+
+/** "2026-12-19" -> "১৯ ডিসেম্বর" */
+private fun bnDate(isoDate: String): String {
+    val parts = isoDate.split("-")
+    val month = parts.getOrNull(1)?.toIntOrNull() ?: return ""
+    val day = parts.getOrNull(2)?.toIntOrNull() ?: return ""
+    return bn(day) + " " + (BN_MONTHS.getOrNull(month - 1) ?: "")
+}
+
+/** The menu item: smaller than the categories, in its own orange colour. */
+@Composable
+private fun KhelaMenuRow(selected: Boolean, count: Int, onClick: () -> Unit) {
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val orange = khelaColor(dark)
+    Surface(
+        color = if (selected) orange else khelaSoft(dark),
+        shape = RoundedCornerShape(50),
+        border = androidx.compose.foundation.BorderStroke(1.dp, orange),
+        modifier = Modifier
+            .padding(start = 12.dp, top = 4.dp, bottom = 6.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            if (count > 0) "আজকের খেলা · " + bn(count) else "আজকের খেলা",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) Color.White else orange,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+        )
+    }
+}
+
+/** The schedule: one card, grouped by sport, scrollable however many matches there are. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun KhelaScreen(k: AjkerKhela?, onOpen: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val dark = colors.background.luminance() < 0.5f
+    val orange = khelaColor(dark)
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(start = 14.dp, end = 14.dp, top = 64.dp, bottom = 24.dp),
+    ) {
+        Surface(
+            color = colors.surface,
+            shape = RoundedCornerShape(16.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, orange),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "টিভিতে আজকের খেলা",
+                        style = type.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = orange,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (k != null && k.date.isNotBlank()) {
+                        Text(bnDate(k.date), style = type.labelLarge, color = colors.onSurfaceVariant)
+                    }
+                }
+                val items = k?.items ?: emptyList()
+                if (items.isEmpty()) {
+                    Text(
+                        "আজকের খেলার তালিকা এখনো আসেনি। সাধারণত সকাল ৭–৯টার মধ্যে আসে।",
+                        style = type.bodyLarge,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                    )
+                } else {
+                    // one group per sport, in the order sports first appear; times stay in the list's order
+                    items.groupBy { it.sport }.forEach { (sport, rows) ->
+                        Text(
+                            sport,
+                            style = type.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = orange,
+                            modifier = Modifier.padding(top = 14.dp, bottom = 4.dp),
+                        )
+                        rows.forEach { m ->
+                            HorizontalDivider(color = colors.surfaceVariant)
+                            Row(Modifier.padding(vertical = 8.dp)) {
+                                Text(
+                                    m.time,
+                                    style = type.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                    modifier = Modifier.width(96.dp),
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(m.match, style = type.bodyLarge, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                                    val detail = listOf(m.tournament, m.channels).filter { d -> d.isNotBlank() }.joinToString(" · ")
+                                    if (detail.isNotBlank()) {
+                                        Text(detail, style = type.bodyMedium, color = colors.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (k != null && k.sources.isNotEmpty()) {
+                    HorizontalDivider(Modifier.padding(top = 10.dp, bottom = 4.dp), color = colors.surfaceVariant)
+                    FlowRow(verticalArrangement = Arrangement.Center) {
+                        val head = (if (k.updatedAt > 0L) "হালনাগাদ " + timeAgo(k.updatedAt) + " · " else "") + "সূত্র:"
+                        Text(head, style = type.labelMedium, color = colors.onSurfaceVariant, modifier = Modifier.padding(vertical = 6.dp))
+                        k.sources.forEach { src ->
+                            Text(
+                                src.name + " ↗",
+                                style = type.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onOpen(src.url) }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ search, added in 0.0.5
+
+/** Every word of the query must appear in the headline or the brief (Bangla or English, any letter case). */
+private fun matches(s: Story, words: List<String>): Boolean {
+    val text = (s.headline + " " + s.summary).lowercase()
+    return words.all { text.contains(it) }
+}
+
+@Composable
+private fun SearchScreen(
+    current: List<Story>,
+    past: List<Story>?,
+    loading: Boolean,
+    onOpenStory: (Story) -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    var query by rememberSaveable { mutableStateOf("") }
+    val words = remember(query) { query.lowercase().split(" ").map { it.trim() }.filter { it.isNotEmpty() } }
+    val results = remember(words, current, past) {
+        if (words.isEmpty()) {
+            emptyList()
+        } else {
+            val seen = HashSet<String>()
+            (current + (past ?: emptyList()))
+                .filter { seen.add(it.id) && matches(it, words) }
+                .sortedByDescending { if (it.publishedAt > 0L) it.publishedAt else it.updatedAt }
+                .take(100)
+        }
+    }
+    Surface(color = colors.background, modifier = Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(8.dp)) {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "ফিরে যান", tint = colors.onBackground)
+                }
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("খবর খুঁজুন: নাম, জায়গা, বিষয়…") },
+                    singleLine = true,
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            Box(
+                                Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .clickable { query = "" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Filled.Close, contentDescription = "মুছুন")
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                )
+            }
+            val note = when {
+                loading -> "গত ৭ দিনের খবর আনা হচ্ছে… এখন শুধু এখনকার খবরে খোঁজা হচ্ছে।"
+                past == null || past.isEmpty() -> "এখনকার খবরে খোঁজা হচ্ছে (পুরোনো খবর আনা যায়নি)।"
+                else -> "এখনকার ও গত ৭ দিনের " + bn(past.size) + "টি খবরে খোঁজা হচ্ছে।"
+            }
+            Text(note, style = type.labelMedium, color = colors.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                if (words.isNotEmpty() && results.isEmpty()) {
+                    Text(
+                        "কিছু পাওয়া যায়নি। অন্য শব্দে চেষ্টা করুন।",
+                        style = type.bodyLarge,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+                if (results.size == 100) {
+                    Text(
+                        "প্রথম ১০০টি ফল দেখানো হচ্ছে। আরও শব্দ যোগ করে খোঁজ ছোট করুন।",
+                        style = type.labelMedium,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                }
+                results.forEach { s ->
+                    Surface(
+                        color = colors.surface,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 5.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onOpenStory(s) },
+                    ) {
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                            Text(
+                                s.categoryName + " · " + timeAgo(if (s.publishedAt > 0L) s.publishedAt else s.updatedAt),
+                                style = type.labelMedium,
+                                color = colors.primary,
+                            )
+                            Text(
+                                s.headline,
+                                style = type.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.onSurface,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                            Text(
+                                s.summary,
+                                style = type.bodyMedium,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ archive (Internet Archive), added in 0.0.5
+// A permanent copy of a source article on web.archive.org, for people who cite news: if an outlet later edits or
+// deletes the article, the archived copy still shows what it said. Only the Internet Archive's own pages open.
+
+/** Bangla letters in a link written as codes, as the Internet Archive's addresses need. */
+private fun asciiUrl(url: String): String = buildString {
+    url.forEach { c -> if (c.code < 128) append(c) else append(java.net.URLEncoder.encode(c.toString(), "UTF-8")) }
+}
+
+@Composable
+private fun ArchiveDialog(s: Story, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val prefs = remember { context.getSharedPreferences("archived", Context.MODE_PRIVATE) }
+    var chosen by remember { mutableStateOf(if (s.sources.size == 1) s.sources.first() else null) }
+    var note by remember { mutableStateOf("") }
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = {
+            Text(chosen?.name ?: "কোন খবরটা আর্কাইভ করবেন?", fontWeight = FontWeight.Bold)
+        },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                val src = chosen
+                if (src == null) {
+                    Text("Internet Archive-এ খবরের স্থায়ী কপি", style = type.bodyMedium, color = colors.onSurfaceVariant)
+                    s.sources.forEach { x ->
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { chosen = x; note = "" }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                        ) {
+                            Text(x.name, style = type.bodyLarge, fontWeight = FontWeight.SemiBold)
+                            val sub = if (prefs.contains(x.url)) "এই ফোন থেকে আর্কাইভে পাঠানো হয়েছে ✓" else x.title
+                            if (sub.isNotBlank()) {
+                                Text(
+                                    sub,
+                                    style = type.bodyMedium,
+                                    color = if (prefs.contains(x.url)) colors.primary else colors.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    ArchiveOption("এখনই স্থায়ী কপি সেভ করুন", "পরে খবর বদলালেও এই কপি থাকবে", true) {
+                        openUrl(context, "https://web.archive.org/save/" + asciiUrl(src.url))
+                        prefs.edit().putLong(src.url, System.currentTimeMillis()).apply()
+                        note = "Internet Archive খুলেছে। সেভ শেষ হলে সেখানে ঠিকানার ঘরে স্থায়ী লিংক পাবেন।"
+                    }
+                    ArchiveOption("আগে সেভ করা কপি দেখুন", "খবর বদলানোর আগের রূপ দেখতে কাজে লাগে", false) {
+                        openUrl(context, "https://web.archive.org/web/*/" + asciiUrl(src.url))
+                    }
+                    ArchiveOption("মূল লিংক কপি করুন", "", false) {
+                        clipboard.setText(AnnotatedString(src.url))
+                        note = "লিংক কপি হয়েছে।"
+                    }
+                    if (note.isNotBlank()) {
+                        Text(note, style = type.bodyMedium, color = colors.primary, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onClose) { Text("বন্ধ করুন") }
+        },
+        dismissButton = if (chosen != null && s.sources.size > 1) {
+            { androidx.compose.material3.TextButton(onClick = { chosen = null; note = "" }) { Text("পেছনে") } }
+        } else {
+            null
+        },
+    )
+}
+
+@Composable
+private fun ArchiveOption(title: String, sub: String, strong: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 4.dp),
+    ) {
+        Text(
+            title,
+            style = type.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = if (strong) colors.primary else colors.onSurface,
+        )
+        if (sub.isNotBlank()) Text(sub, style = type.bodyMedium, color = colors.onSurfaceVariant)
     }
 }

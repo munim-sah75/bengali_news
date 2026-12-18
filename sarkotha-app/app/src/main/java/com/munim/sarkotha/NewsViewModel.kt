@@ -20,12 +20,17 @@ data class UiState(
     val topRequest: Int = 0,        // goes up each time the list should jump to the newest story
     val themeMode: Int = THEME_PHONE,
     val accent: Int = ACCENT_GREEN,
+    val past: List<Story>? = null,   // briefs of the last days, for search (null until loaded)
+    val pastLoading: Boolean = false,
 )
 
 /** Coming back to the app after this long counts as a new visit: fresh news, from the top. */
 private const val NEW_VISIT_MS = 10 * 60 * 1000L
 
 const val ALL = "all"
+
+/** The আজকের খেলা menu item: the TV sports schedule instead of stories. */
+const val KHELA = "khela"
 
 class NewsViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -97,6 +102,16 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
     fun setAccent(id: Int) {
         settings.edit().putInt("accent", id).apply()
         _state.update { it.copy(accent = id) }
+    }
+
+    /** Loads the briefs of the last days for search (once per opening of the search screen at most). */
+    fun loadPast() {
+        if (_state.value.pastLoading) return
+        _state.update { it.copy(pastLoading = true) }
+        viewModelScope.launch {
+            val past = repo.past()
+            _state.update { it.copy(past = past, pastLoading = false) }
+        }
     }
 
     fun selectCategory(id: String) {

@@ -19,6 +19,7 @@ const val ACCENT_GREEN = 0
 const val ACCENT_RED = 1
 const val ACCENT_BLUE = 2
 const val ACCENT_YELLOW = 3
+const val ACCENT_PURPLE = 4
 
 /** The colour parts that change with the chosen colour. Backgrounds and text colours never change. */
 class AccentSet(
@@ -60,7 +61,16 @@ val ACCENTS = listOf(
         AccentSet(Color(0xFF946200), Color.White, Color(0xFFFFF1D0), Color(0xFF6B4700), Color(0xFFFCE8B8), Color(0xFF5A3C00)),
         AccentSet(Color(0xFFF2C14E), Color(0xFF3D2B00), Color(0xFF3A3220), Color(0xFFFCE6A8), Color(0xFF4A3D1C), Color(0xFFFFE9B0)),
     ),
+    Accent(
+        ACCENT_PURPLE, "বেগুনি", Color(0xFF6A3FA0),
+        AccentSet(Color(0xFF6A3FA0), Color.White, Color(0xFFEFE6FA), Color(0xFF4E2A7F), Color(0xFFE4D7F6), Color(0xFF3D1F66)),
+        AccentSet(Color(0xFFC3A4F0), Color(0xFF2E1250), Color(0xFF2A2235), Color(0xFFE6D8FB), Color(0xFF352A45), Color(0xFFEBDFFC)),
+    ),
 )
+
+/** আজকের খেলা's own colour (orange), the same whatever app colour is chosen, so it always stands apart. */
+fun khelaColor(dark: Boolean): Color = if (dark) Color(0xFFF59E4B) else Color(0xFFC2570C)
+fun khelaSoft(dark: Boolean): Color = if (dark) Color(0xFF33241A) else Color(0xFFFFF1E4)
 
 fun accentOf(id: Int): Accent = ACCENTS.firstOrNull { it.id == id } ?: ACCENTS[0]
 

@@ -11,6 +11,9 @@ import java.net.URL
 /** Where the backend publishes the news. */
 const val FEED_URL = "https://munim-sah75.github.io/bengali_news/news.json"
 
+/** Briefs of the last 7 days, for search (downloaded only when the reader searches). */
+const val PAST_URL = "https://munim-sah75.github.io/bengali_news/past.json"
+
 /** Newest app version and its "what's new", published on the website with the news (no hourly limit). */
 const val APP_INFO_URL = "https://munim-sah75.github.io/bengali_news/app.json"
 
@@ -39,6 +42,35 @@ fun isNewer(remote: String, local: String): Boolean {
 class NewsRepository(context: Context) {
 
     private val cacheFile = File(context.filesDir, "news.json")
+    private val pastFile = File(context.filesDir, "past.json")
+
+    /** Briefs of the last days for search: the saved copy if it is under 30 minutes old, else a fresh download
+     *  (and the saved copy when offline). Empty list when neither works. */
+    suspend fun past(): List<Story> = withContext(Dispatchers.IO) {
+        val fresh = pastFile.exists() && System.currentTimeMillis() - pastFile.lastModified() < 30 * 60 * 1000L
+        if (!fresh) {
+            try {
+                val conn = URL("$PAST_URL?t=${System.currentTimeMillis() / 60_000}").openConnection() as HttpURLConnection
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 30_000
+                try {
+                    if (conn.responseCode == 200) {
+                        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        parsePast(text) // only a file that reads correctly replaces the saved copy
+                        pastFile.writeText(text)
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+            }
+        }
+        try {
+            if (pastFile.exists()) parsePast(pastFile.readText()) else emptyList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
 
     /** Last downloaded news, so the app opens instantly and works offline. */
     fun cached(): Feed? =

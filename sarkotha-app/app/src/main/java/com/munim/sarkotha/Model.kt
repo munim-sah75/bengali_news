@@ -22,10 +22,28 @@ data class Story(
     val sources: List<Source>,
 )
 
+/** One match in আজকের খেলা (today's matches on TV), as the papers' daily lists give it. */
+data class KhelaItem(
+    val sport: String,
+    val tournament: String,
+    val match: String,
+    val time: String,
+    val channels: String,
+)
+
+/** আজকের খেলা: today's TV sports schedule, rebuilt by the backend a few times a day. */
+data class AjkerKhela(
+    val date: String,      // the day the list is for, "2026-12-19"
+    val updatedAt: Long,
+    val items: List<KhelaItem>,
+    val sources: List<Source>,
+)
+
 data class Feed(
     val generatedAt: Long,
     val categories: List<Category>,
     val stories: List<Story>,
+    val khela: AjkerKhela? = null,
 )
 
 private fun parseTime(s: String?): Long =
@@ -49,18 +67,43 @@ fun parseFeed(json: String): Feed {
         }
     }
 
+    val stories = parseStories(root)
+
+    var khela: AjkerKhela? = null
+    root.optJSONObject("ajker_khela")?.let { k ->
+        val items = mutableListOf<KhelaItem>()
+        k.optJSONArray("items")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val x = arr.optJSONObject(i) ?: continue
+                if (x.str("match").isBlank()) continue
+                items += KhelaItem(x.str("sport"), x.str("tournament"), x.str("match"), x.str("time"), x.str("channels"))
+            }
+        }
+        khela = AjkerKhela(k.str("date"), parseTime(k.str("updated_at")), items, parseSources(k))
+    }
+    return Feed(parseTime(root.str("generated_at")), categories, stories, khela)
+}
+
+/** past.json: the briefs of the last days, for search (same story format as news.json). */
+fun parsePast(json: String): List<Story> = parseStories(JSONObject(json))
+
+private fun parseSources(o: JSONObject): List<Source> {
+    val sources = mutableListOf<Source>()
+    o.optJSONArray("sources")?.let { sa ->
+        for (j in 0 until sa.length()) {
+            val x = sa.optJSONObject(j) ?: continue
+            val url = x.str("url")
+            if (url.startsWith("http")) sources += Source(x.str("name"), url, x.str("title"))
+        }
+    }
+    return sources
+}
+
+private fun parseStories(root: JSONObject): List<Story> {
     val stories = mutableListOf<Story>()
     root.optJSONArray("stories")?.let { arr ->
         for (i in 0 until arr.length()) {
             val s = arr.optJSONObject(i) ?: continue
-            val sources = mutableListOf<Source>()
-            s.optJSONArray("sources")?.let { sa ->
-                for (j in 0 until sa.length()) {
-                    val x = sa.optJSONObject(j) ?: continue
-                    val url = x.str("url")
-                    if (url.startsWith("http")) sources += Source(x.str("name"), url, x.str("title"))
-                }
-            }
             val image = s.optJSONObject("image")
             val imageUrl = image?.str("url")?.takeIf { it.startsWith("https://") }
             val headline = s.str("headline")
@@ -77,9 +120,9 @@ fun parseFeed(json: String): Feed {
                 score = s.optDouble("score", 0.0),
                 imageUrl = imageUrl,
                 imageCredit = image?.str("credit")?.takeIf { it.isNotBlank() },
-                sources = sources,
+                sources = parseSources(s),
             )
         }
     }
-    return Feed(parseTime(root.str("generated_at")), categories, stories)
+    return stories
 }
