@@ -614,7 +614,8 @@
       "name": "খোলা কাগজ",
       "homepage": "https://www.kholakagojbd.com",
       "feeds": ["homepage:https://www.kholakagojbd.com/"],
-      "note": "Added 18 Dec 2026. Its sitemaps have no headlines or dates (one lists 26,000 links), so the links on its homepage are read; homepage links must pass the date check.",
+      "note": "Added 18 Dec 2026. Its sitemaps have no headlines or dates (one lists 26,000 links), so the links on its homepage are read; homepage links must pass the date check. Its pages give the time only in JSON-LD, as Bangladesh time wrongly marked UTC (10:07 PM written as 22:07+00:00), so dates_are_local makes the pipeline read them as Bangladesh time. Its site is behind Cloudflare and may also turn GitHub away at times.",
+      "dates_are_local": true,
       "enabled": true
     },
     {
