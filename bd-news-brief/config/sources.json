@@ -558,7 +558,7 @@
       "name": "ইউএনবি",
       "homepage": "https://unb.com.bd/bangla",
       "feeds": ["homepage:https://unb.com.bd/bangla/"],
-      "note": "Added 18 Dec 2026. News agency (like BSS). Its site has no feed or sitemap and mixes English and Bangla, so only the links on its Bangla homepage are read; homepage links must pass the date check.",
+      "note": "Added 18 Dec 2026. News agency (like BSS). Its site has no feed or sitemap and mixes English and Bangla, so only the links on its Bangla homepage are read; homepage links must pass the date check. Its pages give the date only as text ('Publish- December 17, 2026, 08:51 PM'), which extract.py reads since 18 Dec 2026. If it still gives nothing after a few days: set enabled to false only once no UNB story is left in the app.",
       "enabled": true
     },
     {
@@ -597,8 +597,8 @@
       "id": "amarsangbad",
       "name": "আমার সংবাদ",
       "homepage": "https://www.amarsangbad.com",
-      "feeds": ["https://www.amarsangbad.com/sitemaps/news-sitemap.xml", "homepage:https://www.amarsangbad.com/"],
-      "note": "Added 18 Dec 2026. News sitemap (headlines and times) plus homepage links as a backup: on 18 Dec its sitemap's newest story was 9 hours older than the homepage's.",
+      "feeds": ["https://www.amarsangbad.com/sitemaps/news-sitemap.xml"],
+      "note": "Added 18 Dec 2026. Read from its news sitemap (headlines and times). Homepage links were also read at first, but undated homepage links sort before dated sitemap stories and filled all 80 places, so the first run got 0 (18 Dec 2026, 11:10 PM); removed.",
       "enabled": true
     },
     {
