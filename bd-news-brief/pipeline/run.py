@@ -218,7 +218,7 @@ def collect(sources, state, now, report):
         # the site works if it gave anything; a homepage with only already-seen or old links still counts as working
         answered = bool(keep) or any(it.get("from_home") for it in items)
         st = reads[src["id"]] = {}
-        keep = check_dates(keep, state, now, cutoff, stats=st)
+        keep = check_dates(keep, state, now, cutoff, stats=st, local_dates=src.get("dates_are_local", False))
         # fill missing titles from the page (some sitemaps have no headline)
         missing = [i for i in keep if not i["title"] and i["url"] not in state["articles"]][:25]
         if missing:
@@ -352,14 +352,16 @@ def clean_stored_titles(state, sources_by_id):
         print(f"  {n} stored headlines: site name at the end removed")
 
 
-def check_dates(items, state, now, cutoff, limit=30, stats=None):
+def check_dates(items, state, now, cutoff, limit=30, stats=None, local_dates=False):
     """News with no date of its own must prove it is new before it is used.
     - Links read from a homepage (sites with no feed) carry no date at all, and such pages often keep weeks-old
       stories on show. Their own page is read for the publish date: kept only if it is recent; dropped if the date
       is old or cannot be found.
     - Sitemap entries that only give a "last changed" time (an old article edited today looks new), and feed items
       with no date, are checked the same way; if their page shows no date they are kept as before.
-    At most `limit` pages per source per run; homepage links beyond that wait for the next run."""
+    At most `limit` pages per source per run; homepage links beyond that wait for the next run.
+    local_dates: the site labels Bangladesh time as UTC ("22:07+00:00" for 10:07 PM, Khola Kagoj, 18 Dec 2026),
+    which made every fresh story look 6 hours in the future, so it was dropped. Such times are read as Bangladesh time."""
     seen = state.setdefault("seen", {})
     if items and net.is_slow(items[0]["url"]):
         limit = min(limit, 3)  # the site asks for a long pause between visits: the rest wait for later runs
@@ -379,6 +381,8 @@ def check_dates(items, state, now, cutoff, limit=30, stats=None):
         status, page = net.fetch(it["url"])
         ex = extract.extract(page)
         d = feeds.parse_date(ex.get("published"))
+        if d and local_dates and re.search(r"(Z|[+-]00:?00)$", (ex.get("published") or "").strip()):
+            d -= timedelta(hours=6)
         if d and cutoff <= d.timestamp() <= now.timestamp() + 3600:
             it["published"], it["dated"] = d, True
             if not it.get("image") and ex.get("image"):
