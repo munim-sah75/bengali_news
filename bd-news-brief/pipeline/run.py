@@ -1203,10 +1203,15 @@ def amounts(text):
 
 def spelled_amounts(text):
     """Amounts written in words ("এক লাখ সাতান্ন হাজার", "চারশ বাহাত্তর টাকা"): a number word followed by a unit
-    or another number word. "এক" alone ("এক নারী") is not an amount."""
-    words = re.findall(r"[\u0980-\u09FF]+", text or "")
+    or another number word. "এক" alone ("এক নারী") is not an amount.
+    The two words must stand side by side with only a space between them. Before 21 Dec 2026 words on both sides
+    of a full stop were paired too: "…সম্ভব নয়। তিন দিন…" ("not possible. Three days…", নয় = "not" as well as
+    "nine") was taken for the amount "নয় তিন" and a correct brief was sent back to be rewritten."""
     found = []
-    for a, b in zip(words, words[1:]):
+    for a, b in zip(re.split(r"\s+", text or ""), re.split(r"\s+", text or "")[1:]):
+        if not re.fullmatch(r"[\u0980-\u09FF]+", a):
+            continue  # punctuation after the word (। , : …): the next word starts a new phrase
+        b = re.match(r"[\u0980-\u09FF]*", b).group()  # "হাজার," / "লাখ।" still count as units
         if (a in NUMBER_WORDS or a in HUNDRED_WORDS) and (
                 b in UNIT_VALUE or b in NUMBER_WORDS or b in HUNDRED_WORDS or b.startswith(("লাখ", "হাজার", "কোটি"))):
             found.append(f"{a} {b}")
