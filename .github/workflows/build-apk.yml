@@ -1,10 +1,11 @@
 name: Build app
 
-# Builds the Android app (folder sarkotha-app) whenever its files change, and publishes the APK
-# as a GitHub PRE-release named after the app version (for example v0.0.6). News updates do not trigger it.
-# A pre-release is for testing: users' apps and the download link only see the "latest" release, so
-# nobody gets it until you test it and then, on the release page, tick "Set as the latest release"
-# (and untick "Set as a pre-release"). The next news run (within 30 min) then tells the apps.
+# Builds the Android app (folder sarkotha-app) whenever its files change, and puts the APK in a DRAFT release
+# named after the app version (for example "সারকথা 0.0.7"). News updates do not trigger it.
+# A draft is for testing: only you (signed in to GitHub) can see or download it; no visitor, bot or user's app
+# can. Each new build of the same version replaces the APK in the same draft. On release day open the draft,
+# tick "Set as the latest release" and press "Publish release"; the next news run (within 30 min) tells the apps.
+# (21 Dec 2026: drafts instead of pre-releases, so nobody can install a test 0.0.7 and then miss the real 0.0.7.)
 on:
   push:
     paths:
@@ -75,14 +76,32 @@ jobs:
             echo "---"
             echo "Install: download sarkotha.apk on your phone and open it. It installs over the previous version. (build ${{ github.run_number }})"
           } > notes.md
-          if gh release view "$tag" >/dev/null 2>&1; then
-            # same version built again: replace the APK and the text (a release you already made latest stays latest)
-            gh release upload "$tag" sarkotha.apk --clobber
-            gh release edit "$tag" --notes-file notes.md
+          # find this version's release, drafts included (a draft has no tag yet, so look it up by name in the list)
+          rel=$(gh api "repos/$GH_REPO/releases?per_page=100" \
+                --jq "[.[] | select(.tag_name == \"$tag\")][0] | select(. != null) | \"\\(.id) \\(.draft)\"")
+          id=${rel%% *}; draft=${rel##* }
+          if [ -z "$rel" ]; then
+            # a tag left behind by a deleted release would pin the new release to an old commit: remove it first
+            if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+              gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$tag" && echo "Removed the old tag $tag (no release used it)."
+            fi
+            gh release create "$tag" sarkotha.apk --draft --title "সারকথা $APP_VERSION" --notes-file notes.md \
+              --target "${{ github.sha }}"
+            echo "New DRAFT release made for $APP_VERSION."
           else
-            gh release create "$tag" sarkotha.apk --title "সারকথা $APP_VERSION" --notes-file notes.md \
-              --target "${{ github.sha }}" --prerelease
+            # same version built again: replace the APK and the text in the same release (draft or published)
+            old=$(gh api "repos/$GH_REPO/releases/$id/assets" --jq '.[] | select(.name == "sarkotha.apk") | .id')
+            for a in $old; do gh api -X DELETE "repos/$GH_REPO/releases/assets/$a"; done
+            curl -sSf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/vnd.android.package-archive" \
+              --data-binary @sarkotha.apk "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=sarkotha.apk" >/dev/null
+            if [ "$draft" = "true" ]; then
+              gh api -X PATCH "repos/$GH_REPO/releases/$id" -F body=@notes.md -f target_commitish="${{ github.sha }}" >/dev/null
+              echo "DRAFT release for $APP_VERSION updated with this build."
+            else
+              gh api -X PATCH "repos/$GH_REPO/releases/$id" -F body=@notes.md >/dev/null
+              echo "::warning::$APP_VERSION is already published: its APK was replaced. Raise the version for test builds."
+            fi
           fi
-          echo "TEST download (pre-release, users don't see it yet): https://github.com/${GH_REPO}/releases/download/$tag/sarkotha.apk"
-          echo "When it works: open https://github.com/${GH_REPO}/releases/tag/$tag, tap the pencil, untick 'Set as a pre-release',"
-          echo "tick 'Set as the latest release', then 'Update release'. Users' apps hear about it at the next news run."
+          echo "Test it: open https://github.com/${GH_REPO}/releases on your phone, signed in to GitHub."
+          echo "The draft 'সারকথা $APP_VERSION' is at the top (only you see it): tap sarkotha.apk and install."
+          echo "Release day: open the draft, tap the pencil, tick 'Set as the latest release', press 'Publish release'."
