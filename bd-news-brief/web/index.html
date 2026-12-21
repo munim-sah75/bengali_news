@@ -94,6 +94,7 @@
   <div class="sortbar">সাজানো:
     <button class="sort on" data-sort="latest">সর্বশেষ</button>
     <button class="sort" data-sort="top">গুরুত্বপূর্ণ</button>
+    <button class="sort" data-sort="oldest">পুরোনো</button>
   </div>
 </header>
 <main id="list"><div class="empty">খবর লোড হচ্ছে…</div></main>
@@ -172,7 +173,8 @@ function render() {
   if (current === "khela") { list.append(khelaCard()); return; }  // the schedule only; sports news is under খেলা
   const stories = data.stories.filter(s => current === "all" || s.category === current)
     .sort((a, b) => sortBy === "top" ? b.score - a.score
-                                     : (b.published_at || "").localeCompare(a.published_at || ""));
+                  : sortBy === "oldest" ? (a.published_at || "").localeCompare(b.published_at || "")  // oldest first
+                  : (b.published_at || "").localeCompare(a.published_at || ""));
   if (!stories.length) { list.append(el("div", {class: "empty"}, "এই বিভাগে এখন কোনো খবর নেই।")); return; }
   stories.forEach(s => list.append(storyCard(s)));
 }
