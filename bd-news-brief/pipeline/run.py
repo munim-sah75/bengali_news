@@ -21,6 +21,7 @@ import shutil
 import time
 import sys
 from collections import Counter
+from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -1660,6 +1661,70 @@ KHELA_NOT_TEAMS = ("টোয়েন্টি", "স্পোর্টস", "�
 KHELA_CHANNEL_SKIP = {"স্পোর্টস", "সরাসরি", "অ্যাপ", "এবং", "চ্যানেল"}
 
 
+class _KhelaPageText(HTMLParser):
+    """All the visible text of a page, one line per block (paragraph, line, list item, table row). The normal article
+    reader is no good for the lists: it leaves out tables and every line shorter than 25 letters, and a list is made
+    of exactly such lines ("চেলসি–অ্যাস্টন ভিলা" / "রাত ২টা" / "টি স্পোর্টস"). Found on 21 Dec 2026: the AI only got the
+    lists' opening sentences and guessed the rest."""
+    SKIP = {"script", "style", "noscript", "nav", "footer", "header", "aside", "form", "button", "svg", "select",
+            "iframe", "template", "head", "title"}
+    BLOCK = {"p", "div", "li", "tr", "br", "h1", "h2", "h3", "h4", "h5", "h6", "table", "section", "article", "ul",
+             "ol", "dd", "dt", "blockquote", "figure"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.skip, self.out = 0, []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+        elif tag in ("td", "th"):
+            self.out.append(" · ")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br":
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(data)
+
+
+def khela_page_text(page):
+    """The schedule part of a list page as plain text: from a little before the first match that has a time after
+    it to a little after the last one (menus, sidebars and "related news" fall away). Empty when no such match."""
+    p = _KhelaPageText()
+    try:
+        p.feed(page or "")
+    except Exception:  # noqa: BLE001 - a broken page gives no list, never a crash
+        return ""
+    lines = [" ".join(x.split()) for x in "".join(p.out).split("\n")]
+    text = re.sub(r"[‐‑‒–—―-]", "–", "\n".join(x for x in lines if x))  # one kind of dash, lines kept
+    timed = [(a, b) for a, b, _, _ in khela_pairs(text) if re.search(r"[০-৯0-9]", text[b:b + 80])]
+    if not timed:
+        return ""
+    return text[max(0, timed[0][0] - 300):timed[-1][1] + 300][:5000]
+
+
+def fetch_khela_pages(urls):
+    """{url: schedule text} for today's list pages (khela_page_text), read politely like other article pages."""
+    urls, _, _ = polite_subset(urls)
+
+    def one(u):
+        status, page = net.fetch(u)
+        return u, khela_page_text(page if status == 200 else "")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(pool.map(one, urls))
+
+
 def khela_text(text):
     """An outlet's list with every kind of dash written the same way and runs of spaces/lines made single spaces."""
     return " ".join(re.sub(r"[‐‑‒–—―-]", "–", text or "").split())
@@ -1728,7 +1793,7 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
     lists = sorted((u for u, a in arts.items() if is_khela_list(a.get("title"))
                     and parse_iso(a["published"]).astimezone(BD_TZ).date() == bd.date()),
                    key=lambda u: arts[u]["published"], reverse=True)
-    if rec.get("date") == today and rec.get("slot") == key and rec.get("lists") == lists:
+    if rec.get("date") == today and rec.get("slot") == key and rec.get("lists") == lists and rec.get("v") == 2:
         return  # done for this slot, and no new list since
     if not lists:
         return  # no list yet today: yesterday's stays on show (late-night matches) until ajker_khela_output drops it
@@ -1738,21 +1803,19 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
         if n < 2 and len(candidates) < 8:
             candidates.append(u)
             per_outlet[arts[u]["source"]] = n + 1
-    pages = fetch_pages(candidates)
-    bodies = {u: ((pages.get(u) or {}).get("text") or (pages.get(u) or {}).get("description") or "").strip()[:3500]
-              for u in candidates}
+    bodies = fetch_khela_pages(candidates)
     best = {}  # each outlet's list naming the most matches; then the 3 outlets whose lists name the most
     for u in candidates:
-        score = len(khela_pairs(khela_text(bodies[u])))
+        score = len(khela_pairs(bodies.get(u) or ""))
         if score and score > best.get(arts[u]["source"], (0, None))[0]:
             best[arts[u]["source"]] = (score, u)
     picked = [u for _, u in sorted(best.values(), key=lambda x: -x[0])[:3]]
     parts, source_text, texts = [], "", []
     for u in picked:
-        body = bodies[u]
+        body = bodies.get(u) or ""
         if not body:
             continue
-        texts.append(khela_text(body))
+        texts.append(body)
         name = sources_by_id.get(arts[u]["source"], {}).get("name", arts[u]["source"])
         parts.append(f"Outlet: {name}\nHeadline: {arts[u]['title']}\nText:\n{body}")
         source_text += " " + arts[u]["title"] + " " + body
@@ -1786,6 +1849,7 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
         items.append(item)
     state["ajker_khela"] = {
         "date": today, "slot": key, "lists": lists, "items": items, "updated_at": iso(now),
+        "v": 2,  # 21 Dec 2026: lists read in full (tables, short lines) and every match checked; rebuilt once
         "sources": [{"name": sources_by_id.get(arts[u]["source"], {}).get("name", arts[u]["source"]),
                      "url": arts[u].get("link") or u} for u in picked]}
     print(f"  আজকের খেলা: {len(items)} matches from {len(picked)} outlets' lists"
