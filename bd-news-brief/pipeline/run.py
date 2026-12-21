@@ -1640,7 +1640,9 @@ Today is {today} (Bangladesh time). The excerpts are today's lists from one to t
 Return every match shown on TV or online today, once each (the same match from different outlets is one item):
 - sport: the sport in Bangla, e.g. ক্রিকেট, ফুটবল, টেনিস
 - tournament: the competition as the excerpt writes it (empty if none)
-- match: the teams or event as the excerpt writes it, e.g. "বাংলাদেশ–দক্ষিণ আফ্রিকা"
+- match: the teams or event as the excerpt writes it, e.g. "বাংলাদেশ–দক্ষিণ আফ্রিকা". For a women's match (the list says
+  নারী or মহিলা) write নারী after each team: "বাংলাদেশ নারী–নিউজিল্যান্ড নারী"; for an age-group match write the age
+  group the same way: "বাংলাদেশ অ-১৯–ভারত অ-১৯"
 - time: the start time exactly as the excerpt writes it, in Bangla digits, e.g. "বিকেল ৫টা ৩০ মি." or "রাত ২টা"
 - channels: the TV channels and streaming apps exactly as written, e.g. "টি স্পোর্টস, নাগরিক"
 Use ONLY what the excerpts say; never add a match, time or channel, and never change a time. Each match's time and
@@ -1752,9 +1754,17 @@ def khela_side_found(side, words):
     return any(same_word(a, b) for a in mine + [joined] for b in options)
 
 
+KHELA_AGE_RE = re.compile(r"(?:অনূর্ধ্ব|অ)\s*–\s*([০-৯]{2})")
+
+
 def khela_supported(item, texts):
-    """True when an outlet's list has this match's teams with the same start time (all its numbers) and, when the
-    channels name one, a channel word in the stretch right after the teams, before the next match begins.
+    return khela_support(item, texts) is not None
+
+
+def khela_support(item, texts):
+    """When an outlet's list has this match's teams with the same start time (all its numbers) and, when the
+    channels name one, a channel word in the stretch right after the teams, before the next match begins: the labels
+    that list puts on the match (a set, e.g. {"নারী"} or {"অ-১৯"}, often empty); None when no list has it.
     Added 21 Dec 2026: the AI had put "অস্ট্রেলিয়া–নিউজিল্যান্ড" on the Big Bash match's time and on Chelsea–Aston Villa's
     channel, so the card showed the same Test three times and missed two matches."""
     sides = [x for x in khela_text(item["match"]).split("–") if KHELA_WORD_RE.search(x)]
@@ -1762,6 +1772,7 @@ def khela_supported(item, texts):
         sides = sides or [item["match"]]
     numbers = {int(n.translate(BN2EN)) for n in re.findall(r"[০-৯0-9]+", item["time"])}
     channel_words = [w for w in KHELA_WORD_RE.findall(item["channels"]) if len(w) >= 3 and w not in KHELA_CHANNEL_SKIP]
+    labels, found = set(), False
     for text in texts:
         pairs = khela_pairs(text)
         for i, (start, end, left, right) in enumerate(pairs):
@@ -1777,8 +1788,28 @@ def khela_supported(item, texts):
                 continue
             if channel_words and not any(same_word(c, w) for c in channel_words for w in KHELA_WORD_RE.findall(stretch)):
                 continue
-            return True
-    return False
+            found = True
+            # the heading just above the teams, or their own table row: "২য় ওয়ানডে (নারী)", "অ–১৯ এশিয়া কাপ"
+            line = text.rfind("\n", 0, start)
+            above = text.rfind("\n", 0, line) if line > 0 else -1
+            context = text[max(above + 1, start - 60):end]
+            if "নারী" in context or "মহিলা" in context:
+                labels.add("নারী")
+            age = KHELA_AGE_RE.search(context)
+            if age:
+                labels.add("অ-" + age.group(1))
+    return labels if found else None
+
+
+def khela_labelled(match, labels):
+    """"বাংলাদেশ–নিউজিল্যান্ড" + {"নারী"} -> "বাংলাদেশ নারী–নিউজিল্যান্ড নারী" (a label already written stays once)."""
+    sides = [x.strip() for x in khela_text(match).split("–")]
+    if len(sides) < 2 or not labels:
+        return match
+    ages = sorted(x for x in labels if x.startswith("অ-"))
+    tail = " ".join(ages[:1] + (["নারী"] if "নারী" in labels else []))  # always in this order: "বাংলাদেশ অ-১৯ নারী"
+    clean = [" ".join(re.sub(r"নারী|মহিলা|(?:অনূর্ধ্ব|অ)\s*-\s*[০-৯]{2}", " ", x.replace("–", "-")).split()) for x in sides]
+    return "–".join(f"{x} {tail}" if x else x for x in clean)
 
 
 def update_ajker_khela(state, ai, backup, now, sources_by_id):
@@ -1793,7 +1824,7 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
     lists = sorted((u for u, a in arts.items() if is_khela_list(a.get("title"))
                     and parse_iso(a["published"]).astimezone(BD_TZ).date() == bd.date()),
                    key=lambda u: arts[u]["published"], reverse=True)
-    if rec.get("date") == today and rec.get("slot") == key and rec.get("lists") == lists and rec.get("v") == 2:
+    if rec.get("date") == today and rec.get("slot") == key and rec.get("lists") == lists and rec.get("v") == 3:
         return  # done for this slot, and no new list since
     if not lists:
         return  # no list yet today: yesterday's stays on show (late-night matches) until ajker_khela_output drops it
@@ -1843,13 +1874,15 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
         if number_problems(item["match"] + " " + item["time"], source_text):
             dropped += 1  # a time or number that is not in the outlets' lists: left out rather than shown wrong
             continue
-        if not khela_supported(item, texts):
+        labels = khela_support(item, texts)
+        if labels is None:
             unsupported.append(f"{item['match']} | {item['time']} | {item['channels']}")
             continue
+        item["match"] = khela_labelled(item["match"], labels)  # 21 Dec 2026: "বাংলাদেশ নারী–নিউজিল্যান্ড নারী"
         items.append(item)
     state["ajker_khela"] = {
         "date": today, "slot": key, "lists": lists, "items": items, "updated_at": iso(now),
-        "v": 2,  # 21 Dec 2026: lists read in full (tables, short lines) and every match checked; rebuilt once
+        "v": 3,  # 21 Dec 2026: lists read in full, every match checked, women's/age-group matches labelled
         "sources": [{"name": sources_by_id.get(arts[u]["source"], {}).get("name", arts[u]["source"]),
                      "url": arts[u].get("link") or u} for u in picked]}
     print(f"  আজকের খেলা: {len(items)} matches from {len(picked)} outlets' lists"
