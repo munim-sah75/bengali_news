@@ -1,7 +1,10 @@
 name: Build app
 
 # Builds the Android app (folder sarkotha-app) whenever its files change, and publishes the APK
-# as a GitHub Release named after the app version (for example v0.0.1). News updates do not trigger it.
+# as a GitHub PRE-release named after the app version (for example v0.0.6). News updates do not trigger it.
+# A pre-release is for testing: users' apps and the download link only see the "latest" release, so
+# nobody gets it until you test it and then, on the release page, tick "Set as the latest release"
+# (and untick "Set as a pre-release"). The next news run (within 30 min) then tells the apps.
 on:
   push:
     paths:
@@ -73,19 +76,13 @@ jobs:
             echo "Install: download sarkotha.apk on your phone and open it. It installs over the previous version. (build ${{ github.run_number }})"
           } > notes.md
           if gh release view "$tag" >/dev/null 2>&1; then
-            # same version built again: replace the APK and the text
+            # same version built again: replace the APK and the text (a release you already made latest stays latest)
             gh release upload "$tag" sarkotha.apk --clobber
-            gh release edit "$tag" --notes-file notes.md --latest
+            gh release edit "$tag" --notes-file notes.md
           else
             gh release create "$tag" sarkotha.apk --title "সারকথা $APP_VERSION" --notes-file notes.md \
-              --target "${{ github.sha }}" --latest
+              --target "${{ github.sha }}" --prerelease
           fi
-          echo "Download link: https://github.com/${GH_REPO}/releases/latest/download/sarkotha.apk"
-
-      - name: Tell the app about the new version
-        # the news update publishes app.json (version + what's new) on the website, which the app checks
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh workflow run update-news.yml
+          echo "TEST download (pre-release, users don't see it yet): https://github.com/${GH_REPO}/releases/download/$tag/sarkotha.apk"
+          echo "When it works: open https://github.com/${GH_REPO}/releases/tag/$tag, tap the pencil, untick 'Set as a pre-release',"
+          echo "tick 'Set as the latest release', then 'Update release'. Users' apps hear about it at the next news run."
