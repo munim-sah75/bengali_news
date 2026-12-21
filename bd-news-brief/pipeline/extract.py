@@ -1,7 +1,9 @@
 """Pull the headline, photo and main text out of an article page."""
+import email.utils
 import html
 import json
 import re
+from datetime import datetime
 from html.parser import HTMLParser
 
 try:
@@ -118,12 +120,16 @@ MDY_DATE_RE = re.compile(
     re.I)
 PUBLISHED_LABEL_RE = re.compile(r"(প্রকাশ|প্রকাশিত|প্রকাশের সময়|Published|Publish\b)", re.I)
 TAG_RE = re.compile(r"<[^>]+>")
+SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.I | re.S)
 
 
 def _text_date(page):
     """Publish date printed in the page text, for pages with no machine-readable date. Prefers a date that follows
     a "প্রকাশ" label; otherwise the first date with a time after the headline (<h1>). A date in the site's top bar is
     usually today's date, so dates before the headline are never used without the label."""
+    # scripts and styles are not printed text: Khaborer Kagoj's JSON-LD "datePublished": "08:06 pm, 21 December 2026"
+    # was taken as a "Published" label followed by a date without its time (12:00 instead of 20:06)
+    page = SCRIPT_STYLE_RE.sub(" ", page)
     h1 = page.lower().find("<h1")
     text = html.unescape(TAG_RE.sub(" ", page))
     after = html.unescape(TAG_RE.sub(" ", page[h1:])) if h1 >= 0 else ""
@@ -156,6 +162,24 @@ def _text_date(page):
         if m.group(4) and build(m):  # with a time: an article's own date line, not a stray date in the text
             return build(m)
     return ""
+
+
+def _readable_date(s):
+    """True when the pipeline can read this date (ISO "2026-12-21T20:06:00+06:00" or e-mail style
+    "Mon, 21 Dec 2026 20:06:00 +0600"), the two forms feeds.parse_date understands."""
+    s = (s or "").strip()
+    if not s:
+        return False
+    try:
+        datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        pass
+    try:
+        email.utils.parsedate_to_datetime(s)
+        return True
+    except (TypeError, ValueError, IndexError):
+        return False
 
 
 def _clean_text(text):
@@ -198,6 +222,17 @@ def extract(page):
         description=meta.get("og:description") or meta.get("description", ""),
         text=_clean_text(text),
         section=meta.get("article:section") or ld.get("articleSection", ""),
-        published=meta.get("article:published_time") or meta.get("datepublished")
-        or (ld.get("datePublished") if isinstance(ld.get("datePublished"), str) else "") or _text_date(page),
+        published=_published(meta, ld, page),
     )
+
+
+def _published(meta, ld, page):
+    """The page's publish date: the machine-readable one if it can be read, else the one printed on the page.
+    Khaborer Kagoj (21 Dec 2026) writes "datePublished": "08:06 pm, 21 December 2026, Mon", which nothing reads, so
+    every link from its homepage counted as undated and was thrown away, although the page also prints
+    "প্রকাশ: ২১ ডিসেম্বর ২০২৬, ০৮:০৬ পিএম"."""
+    machine = meta.get("article:published_time") or meta.get("datepublished") \
+        or (ld.get("datePublished") if isinstance(ld.get("datePublished"), str) else "") or ""
+    if _readable_date(machine):
+        return machine
+    return _text_date(page) or machine

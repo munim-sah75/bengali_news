@@ -1632,7 +1632,11 @@ def pick_image(state, c, sources_by_id, fit=None, stand_ins=frozenset()):
 # rebuilt at most once per slot (KHELA_SLOTS). The lists still get their normal briefs in the feed as well.
 # Titles vary by outlet: "টিভিতে আজকের খেলা" (most), "আজ টিভিতে যা দেখবেন" (Prothom Alo), "টিভি সূচি" (bdnews24),
 # "…টিভিতে আজকে যত খেলা" (Bangladesh Pratidin). The last three were added on 21 Dec 2026.
-KHELA_TITLE_RE = re.compile(r"আজকের\s*খেলা|টিভিতে\s*(?:আজ|যা\s*দেখবেন)|টিভি\s*সূচি|খেলার\s*সূচি")
+KHELA_TITLE_RE = re.compile(r"আজকের\s*খেলা|খেলার\s*সূচি")
+# looser titles count only on a sports page and only as their own word: "আরটিভিতে আজ যা দেখবেন" (RTV's programmes)
+# and "বিটিভিতে আজ থেকে নতুন ধারাবাহিক" (a drama) are not sports lists (22 Dec 2026)
+KHELA_TV_TITLE_RE = re.compile(r"(?<![\u0980-\u09FF])(?:টিভিতে\s*(?:আজ|যা\s*দেখবেন)|টিভি\s*সূচি)")
+KHELA_SPORTS_URL_RE = re.compile(r"sport|khel|cricket|football", re.I)
 KHELA_SLOTS = (7, 11, 15, 19, 23)  # Bangladesh hours: every 4 hours from 7 AM until midnight
 KHELA_KEEP_UNTIL = 12  # a day's list stays on show until the next day's list arrives, but not past noon the next day
 KHELA_SYSTEM = """You turn Bangladeshi newspapers' daily "টিভিতে আজকের খেলা" lists into one clean list for a news app.
@@ -1652,10 +1656,15 @@ a time or channel, use what most of them say. Order the items by start time thro
 ("রাত ১টা", "রাত ২টা") come last. Write everything in Bangla script."""
 
 
-def is_khela_list(title):
-    return bool(KHELA_TITLE_RE.search(title or ""))
+def is_khela_list(title, url=""):
+    if KHELA_TITLE_RE.search(title or ""):
+        return True
+    return bool(KHELA_TV_TITLE_RE.search(title or "")) and bool(KHELA_SPORTS_URL_RE.search(url or ""))
 
 
+# a start time: "রাত ২টা", "সকাল ৬–৩০ মি.", "দুপুর ২:১৫", "৯:০৩ এএম"; not any number ("আইএলটি২০ চ্যাম্পিয়ন", "৭ ক্রিকেটার")
+KHELA_CLOCK_RE = re.compile(r"(?:ভোর|সকাল|দুপুর|বেলা|বিকাল|বিকেল|সন্ধ্যা|রাত)\s*[০-৯]|[০-৯]{1,2}\s*টা|[০-৯]{1,2}\s*[:.–-]\s*[০-৯]{2}"
+                            r"|[০-৯]\s*(?:এএম|পিএম)|[0-9]\s*(?:am|pm|AM|PM)")
 KHELA_LETTERS = "\u0980-\u09E5\u09F0-\u09FF"  # Bangla letters and signs, without the digits ০-৯
 KHELA_PAIR_RE = re.compile(f"([{KHELA_LETTERS}]+) ?– ?([{KHELA_LETTERS}]+)")
 KHELA_WORD_RE = re.compile(f"[{KHELA_LETTERS}]+")
@@ -1710,7 +1719,7 @@ def khela_page_text(page):
         return ""
     lines = [" ".join(x.split()) for x in "".join(p.out).split("\n")]
     text = re.sub(r"[‐‑‒–—―-]", "–", "\n".join(x for x in lines if x))  # one kind of dash, lines kept
-    timed = [(a, b) for a, b, _, _ in khela_pairs(text) if re.search(r"[০-৯0-9]", text[b:b + 80])]
+    timed = [(a, b) for a, b, _, _ in khela_pairs(text) if KHELA_CLOCK_RE.search(text[b:b + 120])]
     if not timed:
         return ""
     return text[max(0, timed[0][0] - 300):timed[-1][1] + 300][:5000]
@@ -1821,7 +1830,7 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
         return
     today, key = bd.date().isoformat(), f"{bd.date().isoformat()} {slots[-1]}"
     arts, rec = state["articles"], state.get("ajker_khela") or {}
-    lists = sorted((u for u, a in arts.items() if is_khela_list(a.get("title"))
+    lists = sorted((u for u, a in arts.items() if is_khela_list(a.get("title"), u)
                     and parse_iso(a["published"]).astimezone(BD_TZ).date() == bd.date()),
                    key=lambda u: arts[u]["published"], reverse=True)
     if rec.get("date") == today and rec.get("slot") == key and rec.get("lists") == lists and rec.get("v") == 3:
