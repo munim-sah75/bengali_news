@@ -1,4 +1,1 @@
-• আজকের খেলা: a new orange item in the menu. Today's matches on TV in one place, grouped by sport, with start time and channel. Updated five times a day, from 7 AM to 11 PM.
-• Search: find news by name, place or topic, in the current news and the last 7 days. Open it from the menu or the new search button at the top.
-• Archive: the new আর্কাইভ button under each story saves a permanent copy of the original article on the Internet Archive, or opens earlier saved copies. Useful when you cite a news report.
-• A fifth app colour: purple (বেগুনি), in Settings → কাস্টমাইজেশন.
+• New way to sort: "পুরোনো খবর আগে" in the menu shows the oldest stories in the feed first, to catch up on what you missed.
