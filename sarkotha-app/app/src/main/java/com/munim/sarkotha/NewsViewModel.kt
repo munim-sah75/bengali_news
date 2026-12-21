@@ -14,7 +14,7 @@ data class UiState(
     val refreshing: Boolean = false,
     val error: String? = null,
     val category: String = ALL,
-    val sortLatest: Boolean = true,
+    val sort: String = SORT_LATEST,  // SORT_LATEST, SORT_TOP or SORT_OLDEST
     val newVersion: String? = null, // set when a newer app version is published
     val newVersionNotes: String = "", // its "what's new" text
     val topRequest: Int = 0,        // goes up each time the list should jump to the newest story
@@ -31,6 +31,11 @@ const val ALL = "all"
 
 /** The আজকের খেলা menu item: the TV sports schedule instead of stories. */
 const val KHELA = "khela"
+
+/** How the stories are ordered (the menu's "সাজানো"); SORT_OLDEST added in 0.0.7. */
+const val SORT_LATEST = "latest"
+const val SORT_TOP = "top"
+const val SORT_OLDEST = "oldest"
 
 class NewsViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -118,7 +123,7 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(category = id) }
     }
 
-    fun toggleSort() {
-        _state.update { it.copy(sortLatest = !it.sortLatest) }
+    fun setSort(mode: String) {
+        _state.update { it.copy(sort = mode) }
     }
 }

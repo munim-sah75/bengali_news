@@ -221,17 +221,17 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
             feed.categories.filter { it.id in used }
         }
     }
-    val stories = remember(feed, state.category, state.sortLatest) {
+    val stories = remember(feed, state.category, state.sort) {
         val list = feed?.stories?.filter { state.category == ALL || it.category == state.category } ?: emptyList()
-        if (state.sortLatest) {
-            list.sortedByDescending { if (it.publishedAt > 0L) it.publishedAt else it.updatedAt }
-        } else {
-            list.sortedByDescending { it.score }
+        when (state.sort) {
+            SORT_TOP -> list.sortedByDescending { it.score }
+            SORT_OLDEST -> list.sortedBy { if (it.publishedAt > 0L) it.publishedAt else it.updatedAt }  // 0.0.7
+            else -> list.sortedByDescending { if (it.publishedAt > 0L) it.publishedAt else it.updatedAt }
         }
     }
     val pagerState = rememberPagerState(pageCount = { stories.size + 1 }) // +1: the "that's all" page
 
-    LaunchedEffect(state.category, state.sortLatest) {
+    LaunchedEffect(state.category, state.sort) {
         pagerState.scrollToPage(0)
     }
 
@@ -283,11 +283,11 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                     counts = feed?.stories?.groupingBy { it.category }?.eachCount() ?: emptyMap(),
                     total = feed?.stories?.size ?: 0,
                     selected = state.category,
-                    sortLatest = state.sortLatest,
+                    sort = state.sort,
                     generatedAt = feed?.generatedAt ?: 0L,
                     onCategory = { vm.selectCategory(it); scope.launch { drawerState.close() } },
-                    onSort = { latest ->
-                        if (latest != state.sortLatest) vm.toggleSort()
+                    onSort = { mode ->
+                        if (mode != state.sort) vm.setSort(mode)
                         scope.launch { drawerState.close() }
                     },
                     onSettings = {
@@ -727,10 +727,10 @@ private fun MenuList(
     counts: Map<String, Int>,
     total: Int,
     selected: String,
-    sortLatest: Boolean,
+    sort: String,
     generatedAt: Long,
     onCategory: (String) -> Unit,
-    onSort: (Boolean) -> Unit,
+    onSort: (String) -> Unit,
     onSettings: () -> Unit,
     khelaCount: Int,
     onSearch: () -> Unit,
@@ -774,8 +774,9 @@ private fun MenuList(
         )
         HorizontalDivider(Modifier.padding(vertical = 10.dp), color = colors.surfaceVariant)
         SectionTitle("সাজানো")
-        MenuRow("সর্বশেষ খবর আগে", sortLatest, null) { onSort(true) }
-        MenuRow("গুরুত্বপূর্ণ খবর আগে", !sortLatest, null) { onSort(false) }
+        MenuRow("সর্বশেষ খবর আগে", sort == SORT_LATEST, null) { onSort(SORT_LATEST) }
+        MenuRow("গুরুত্বপূর্ণ খবর আগে", sort == SORT_TOP, null) { onSort(SORT_TOP) }
+        MenuRow("পুরোনো খবর আগে", sort == SORT_OLDEST, null) { onSort(SORT_OLDEST) }
         HorizontalDivider(Modifier.padding(vertical = 10.dp), color = colors.surfaceVariant)
         SectionTitle("বিভাগ")
         MenuRow("সব খবর", selected == ALL, total) { onCategory(ALL) }
