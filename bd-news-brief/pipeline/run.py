@@ -1629,7 +1629,9 @@ def pick_image(state, c, sources_by_id, fit=None, stand_ins=frozenset()):
 # Added 19 Dec 2026. Papers post a daily "টিভিতে আজকের খেলা" list (Jugantor, Daily Star Bangla, Bangla Tribune,
 # Rising BD ...). One AI call turns today's lists into one clean schedule (sport, tournament, match, time, channels),
 # rebuilt at most once per slot (KHELA_SLOTS). The lists still get their normal briefs in the feed as well.
-KHELA_TITLE_RE = re.compile(r"আজকের\s*খেলা")
+# Titles vary by outlet: "টিভিতে আজকের খেলা" (most), "আজ টিভিতে যা দেখবেন" (Prothom Alo), "টিভি সূচি" (bdnews24),
+# "…টিভিতে আজকে যত খেলা" (Bangladesh Pratidin). The last three were added on 21 Dec 2026.
+KHELA_TITLE_RE = re.compile(r"আজকের\s*খেলা|টিভিতে\s*(?:আজ|যা\s*দেখবেন)|টিভি\s*সূচি|খেলার\s*সূচি")
 KHELA_SLOTS = (7, 11, 15, 19, 23)  # Bangladesh hours: every 4 hours from 7 AM until midnight
 KHELA_KEEP_UNTIL = 12  # a day's list stays on show until the next day's list arrives, but not past noon the next day
 KHELA_SYSTEM = """You turn Bangladeshi newspapers' daily "টিভিতে আজকের খেলা" lists into one clean list for a news app.
@@ -1640,13 +1642,78 @@ Return every match shown on TV or online today, once each (the same match from d
 - match: the teams or event as the excerpt writes it, e.g. "বাংলাদেশ–দক্ষিণ আফ্রিকা"
 - time: the start time exactly as the excerpt writes it, in Bangla digits, e.g. "বিকেল ৫টা ৩০ মি." or "রাত ২টা"
 - channels: the TV channels and streaming apps exactly as written, e.g. "টি স্পোর্টস, নাগরিক"
-Use ONLY what the excerpts say; never add a match, time or channel, and never change a time. If outlets disagree on
+Use ONLY what the excerpts say; never add a match, time or channel, and never change a time. Each match's time and
+channels are the ones written right after THAT match's teams; never put one match's teams on another match's time
+(e.g. the Big Bash match "স্টারস–হিট" must not become "অস্ট্রেলিয়া–নিউজিল্যান্ড"). If outlets disagree on
 a time or channel, use what most of them say. Order the items by start time through the day; matches after midnight
 ("রাত ১টা", "রাত ২টা") come last. Write everything in Bangla script."""
 
 
 def is_khela_list(title):
     return bool(KHELA_TITLE_RE.search(title or ""))
+
+
+KHELA_LETTERS = "\u0980-\u09E5\u09F0-\u09FF"  # Bangla letters and signs, without the digits ০-৯
+KHELA_PAIR_RE = re.compile(f"([{KHELA_LETTERS}]+) ?– ?([{KHELA_LETTERS}]+)")
+KHELA_WORD_RE = re.compile(f"[{KHELA_LETTERS}]+")
+KHELA_NOT_TEAMS = ("টোয়েন্টি", "স্পোর্টস", "টেন")  # "টি-টোয়েন্টি", "টি-স্পোর্টস": a dash that does not join two teams
+KHELA_CHANNEL_SKIP = {"স্পোর্টস", "সরাসরি", "অ্যাপ", "এবং", "চ্যানেল"}
+
+
+def khela_text(text):
+    """An outlet's list with every kind of dash written the same way and runs of spaces/lines made single spaces."""
+    return " ".join(re.sub(r"[‐‑‒–—―-]", "–", text or "").split())
+
+
+def khela_pairs(text):
+    """Places in a list where two team names are joined by a dash ("চেলসি–অ্যাস্টন ভিলা"): (start, end, left words,
+    right words), the words being the two next to the dash on each side."""
+    found = []
+    for m in KHELA_PAIR_RE.finditer(text):
+        if m.group(1) == "টি" or m.group(2).startswith(KHELA_NOT_TEAMS):
+            continue
+        left = KHELA_WORD_RE.findall(text[max(0, m.start() - 40):m.start(1)])[-1:] + [m.group(1)]
+        right = [m.group(2)] + KHELA_WORD_RE.findall(text[m.end(2):m.end(2) + 40])[:1]
+        found.append((m.start(), m.end(), left, right))
+    return found
+
+
+def khela_side_found(side, words):
+    """True when one side of a match ("নিউজিল্যান্ড", "মেলবোর্ন স্টার্স") is among the words next to a dash; two words
+    written apart in the list ("নিউ জিল্যান্ড") also count."""
+    mine = KHELA_WORD_RE.findall(side)
+    joined = "".join(mine)
+    options = words + ["".join(words[i:i + 2]) for i in range(len(words) - 1)]
+    return any(same_word(a, b) for a in mine + [joined] for b in options)
+
+
+def khela_supported(item, texts):
+    """True when an outlet's list has this match's teams with the same start time (all its numbers) and, when the
+    channels name one, a channel word in the stretch right after the teams, before the next match begins.
+    Added 21 Dec 2026: the AI had put "অস্ট্রেলিয়া–নিউজিল্যান্ড" on the Big Bash match's time and on Chelsea–Aston Villa's
+    channel, so the card showed the same Test three times and missed two matches."""
+    sides = [x for x in khela_text(item["match"]).split("–") if KHELA_WORD_RE.search(x)]
+    if len(sides) < 2:
+        sides = sides or [item["match"]]
+    numbers = {int(n.translate(BN2EN)) for n in re.findall(r"[০-৯0-9]+", item["time"])}
+    channel_words = [w for w in KHELA_WORD_RE.findall(item["channels"]) if len(w) >= 3 and w not in KHELA_CHANNEL_SKIP]
+    for text in texts:
+        pairs = khela_pairs(text)
+        for i, (start, end, left, right) in enumerate(pairs):
+            if len(sides) >= 2:
+                if not (khela_side_found(sides[0], left) and khela_side_found(sides[-1], right)):
+                    continue
+            elif not khela_side_found(sides[0], left + right):
+                continue
+            stop = pairs[i + 1][0] if i + 1 < len(pairs) else len(text)
+            stretch = text[end:min(stop, end + 160)]
+            have = {int(n.translate(BN2EN)) for n in re.findall(r"[০-৯0-9]+", stretch)}
+            if not numbers <= have:
+                continue
+            if channel_words and not any(same_word(c, w) for c in channel_words for w in KHELA_WORD_RE.findall(stretch)):
+                continue
+            return True
+    return False
 
 
 def update_ajker_khela(state, ai, backup, now, sources_by_id):
@@ -1665,18 +1732,27 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
         return  # done for this slot, and no new list since
     if not lists:
         return  # no list yet today: yesterday's stays on show (late-night matches) until ajker_khela_output drops it
-    picked, outlets = [], set()
-    for u in lists:  # one list per outlet, newest first, at most 3
-        if arts[u]["source"] not in outlets and len(picked) < 3:
-            picked.append(u)
-            outlets.add(arts[u]["source"])
-    pages = fetch_pages(picked)
-    parts, source_text = [], ""
+    candidates, per_outlet = [], {}
+    for u in lists:  # newest first: up to 2 per outlet, 8 in all
+        n = per_outlet.get(arts[u]["source"], 0)
+        if n < 2 and len(candidates) < 8:
+            candidates.append(u)
+            per_outlet[arts[u]["source"]] = n + 1
+    pages = fetch_pages(candidates)
+    bodies = {u: ((pages.get(u) or {}).get("text") or (pages.get(u) or {}).get("description") or "").strip()[:3500]
+              for u in candidates}
+    best = {}  # each outlet's list naming the most matches; then the 3 outlets whose lists name the most
+    for u in candidates:
+        score = len(khela_pairs(khela_text(bodies[u])))
+        if score and score > best.get(arts[u]["source"], (0, None))[0]:
+            best[arts[u]["source"]] = (score, u)
+    picked = [u for _, u in sorted(best.values(), key=lambda x: -x[0])[:3]]
+    parts, source_text, texts = [], "", []
     for u in picked:
-        ex = pages.get(u) or {}
-        body = (ex.get("text") or ex.get("description") or "").strip()[:3500]
+        body = bodies[u]
         if not body:
             continue
+        texts.append(khela_text(body))
         name = sources_by_id.get(arts[u]["source"], {}).get("name", arts[u]["source"])
         parts.append(f"Outlet: {name}\nHeadline: {arts[u]['title']}\nText:\n{body}")
         source_text += " " + arts[u]["title"] + " " + body
@@ -1695,7 +1771,7 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
     if not isinstance(raw, list):
         print("  আজকের খেলা: the AI gave no answer; tried again next run")
         return
-    items, dropped = [], 0
+    items, dropped, unsupported = [], 0, []
     for r in raw:
         item = {k: " ".join(str(r.get(k) or "").split())[:120] for k in ("sport", "tournament", "match", "time", "channels")}
         if not (has_bangla(item["match"]) and item["time"]):
@@ -1704,6 +1780,9 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
         if number_problems(item["match"] + " " + item["time"], source_text):
             dropped += 1  # a time or number that is not in the outlets' lists: left out rather than shown wrong
             continue
+        if not khela_supported(item, texts):
+            unsupported.append(f"{item['match']} | {item['time']} | {item['channels']}")
+            continue
         items.append(item)
     state["ajker_khela"] = {
         "date": today, "slot": key, "lists": lists, "items": items, "updated_at": iso(now),
@@ -1711,6 +1790,10 @@ def update_ajker_khela(state, ai, backup, now, sources_by_id):
                      "url": arts[u].get("link") or u} for u in picked]}
     print(f"  আজকের খেলা: {len(items)} matches from {len(picked)} outlets' lists"
           + (f" ({dropped} left out: no match name or time, or a number not in the lists)" if dropped else ""))
+    if unsupported:
+        print(f"    {len(unsupported)} left out: no list has these teams with that time and channel")
+        for x in unsupported[:3]:
+            print(f"      e.g. {x}")
 
 
 def build_output(state, sources_by_id, now):
