@@ -248,7 +248,8 @@ def collect(sources, state, now, report):
         for it in missing:
             ex = extract.extract(net.get(it["url"]))
             it["title"], it["image"] = drop_site_name(ex["title"], src), it["image"] or ex["image"]
-        keep = [i for i in keep if i["title"] or i["url"] in state["articles"]]
+        # no headline found, or an English one (headlines read from the page were not checked before 30 Dec 2026)
+        keep = [i for i in keep if has_bangla(i["title"] or "") or i["url"] in state["articles"]]
         info["empty_runs"] = 0 if answered else info.get("empty_runs", 0) + 1
         if answered:
             # working: back to every run

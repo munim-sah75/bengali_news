@@ -1,6 +1,7 @@
 """Find and read each portal's list of new articles: RSS, Atom, or Google News sitemap."""
 import email.utils
 import html
+import json
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -37,6 +38,20 @@ def parse_date(s):
     if d.tzinfo is None:
         d = d.replace(tzinfo=timezone(timedelta(hours=6)))  # Bangladesh time
     return d.astimezone(timezone.utc)
+
+
+# "৪ মিনিট আগে" / "২ ঘণ্টা আগে" / "১ দিন আগে": how long ago something was published
+AGO_RE = re.compile(r"([0-9০-৯]{1,3})\s*(সেকেন্ড|মিনিট|ঘণ্টা|ঘন্টা|দিন)\s*আগে")
+AGO_SECONDS = {"সেকেন্ড": 1, "মিনিট": 60, "ঘণ্টা": 3600, "ঘন্টা": 3600, "দিন": 86400}
+BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+
+def parse_ago(s):
+    """The time meant by a text that STARTS with "... আগে" (None when it does not)."""
+    m = AGO_RE.match((s or "").strip())
+    if not m:
+        return None
+    return now_utc() - timedelta(seconds=int(m.group(1).translate(BN_DIGITS)) * AGO_SECONDS[m.group(2)])
 
 
 def clean_url(url):
@@ -107,6 +122,11 @@ def parse_feed(text):
         return [], children
 
     if kind == "urlset":
+        # Bonik Barta (30 Dec 2026) puts its list of daily news sitemaps inside a <urlset>, next to 4 menu pages
+        # (categories, topics, polls, home). Only the menu pages were read, so it never gave any news.
+        nested = [_text(sm, "loc") for sm in _children(root, "sitemap")]
+        if any(nested):
+            return [], [(loc, None) for loc in nested if loc]
         for u in _children(root, "url"):
             loc = _text(u, "loc")
             if not loc:
@@ -209,6 +229,20 @@ def _nearby_title(page, m):
     return best[1]
 
 
+def _card_title(inner):
+    """(headline, time) of a homepage card that starts with its age, like Ekhon TV's
+    "৪ মিনিট আগে | ● | বিদেশে এখন | নাইজেরিয়ায় ভয়াবহ ট্রাক দুর্ঘটনা". (None, None) for every other link."""
+    parts = [p for p in (strip_html(x) for x in TAG_RE.split(inner)) if p]
+    if not parts or AGO_RE.fullmatch(parts[0]) is None:
+        return None, None
+    when = parse_ago(parts[0])
+    parts = parts[1:]
+    if parts and parts[0] in ("●", "•", "|", "·"):
+        parts = parts[2:]  # the dot and the section name after it
+    title = next((p for p in parts if len(p) >= 12 and has_bangla(p)), None)
+    return (title, when) if title else (None, None)
+
+
 def homepage_items(home):
     """Fallback for sites with no feed: article links on the homepage (headline = link text)."""
     page = net.get(home)
@@ -224,13 +258,34 @@ def homepage_items(home):
         segs = [x for x in parts.path.split("/") if x]
         if not (len(segs) >= 2 or any(re.search(r"\d{4,}", x) for x in segs) or any(len(x) >= 25 for x in segs)):
             continue
-        title = strip_html(inner) or _nearby_title(page, m)
+        card, when = _card_title(inner)  # the age printed on the card is its date: no need to open the page
+        title = card or strip_html(inner) or _nearby_title(page, m)
         if len(title) < 12 or not has_bangla(title):
             continue
         seen.add(url)
-        items.append(dict(url=url, title=title, published=None, image="", image_caption="", keywords="",
+        items.append(dict(url=url, title=title, published=when, image="", image_caption="", keywords="",
                           description="", from_home=True))
     return items[:150]
+
+
+def json_items(text, url):
+    """Articles from a site's own JSON news list (DBC News, 30 Dec 2026: its homepage holds no article links until
+    this list is loaded). Each entry has id, title, teaser, thumbnail and its age ("১৪ মিনিট আগে")."""
+    try:
+        rows = json.loads(text)
+    except ValueError:
+        return []
+    p = urllib.parse.urlsplit(url)
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        when = parse_ago(r.get("created_at_humans")) if isinstance(r, dict) else None
+        if not when or not r.get("id") or not r.get("title"):
+            continue
+        thumb = r.get("thumbnail") if isinstance(r.get("thumbnail"), dict) else {}
+        out.append(dict(url=f"{p.scheme}://{p.netloc}/articles/{r['id']}", title=strip_html(r["title"]),
+                        published=when, image=thumb.get("original") or "", image_caption="",
+                        keywords=r.get("category") or "", description=strip_html(r.get("teaser"))[:600]))
+    return out
 
 
 def _newsy(url):
@@ -247,7 +302,10 @@ def read_feed(url, depth=0):
     """Read one feed URL; follows a sitemap index one level down to its news/latest children."""
     if url.startswith(HOMEPAGE):
         return homepage_items(url[len(HOMEPAGE):])
-    items, children = parse_feed(net.get(url))
+    text = net.get(url)
+    if (text or "").lstrip().startswith("["):
+        return json_items(text, url)
+    items, children = parse_feed(text)
     if children and depth == 0:
         children = [c for c in children if not NOT_NEWS_LIST_RE.search(urllib.parse.urlsplit(c[0]).path)]
         newsy = [c for c in children if _newsy(c[0])]

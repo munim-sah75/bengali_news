@@ -6,6 +6,8 @@ import re
 from datetime import datetime
 from html.parser import HTMLParser
 
+from .feeds import parse_ago
+
 try:
     import trafilatura  # better text extraction; optional
 except ImportError:  # pragma: no cover
@@ -46,11 +48,30 @@ def _walk(obj, found, articles):
             _walk(v, found, articles)
 
 
-def _ldjson(page):
+def _describes_homepage(obj, title):
+    """True for data that calls the site's HOMEPAGE an article. Ekhon TV (30 Dec 2026) puts it on every page, dated
+    2024-03-19 with the site's name as headline, so all its fresh news looked 2 years old and was thrown away.
+    Both must hold: the entry points to the homepage, and its headline is not this page's headline."""
+    if not isinstance(obj, dict) or not title:
+        return False
+    main, head = obj.get("mainEntityOfPage"), obj.get("headline")
+    link = (main.get("@id") or main.get("url")) if isinstance(main, dict) else main
+    if not isinstance(link, str) or not isinstance(head, str) or not head.strip():
+        return False
+    if not re.match(r"https?://[^/]+/?$", link.strip()):
+        return False
+    a, b = html.unescape(head).strip(), html.unescape(title).strip()
+    return a[:20] not in b and b[:20] not in a
+
+
+def _ldjson(page, title=""):
     found, articles = {}, []
     for block in LDJSON_RE.findall(page):
         try:
-            _walk(json.loads(block.strip()), found, articles)
+            data = json.loads(block.strip())
+            if _describes_homepage(data, title):
+                continue
+            _walk(data, found, articles)
         except (ValueError, RecursionError):
             continue
     # Pages often also describe OTHER articles (related news, "most read") in the same data. When the page names
@@ -197,7 +218,7 @@ def extract(page):
     if not page:
         return dict(title="", image="", description="", text="", section="", published="")
     meta = _meta(page)
-    ld = _ldjson(page)
+    ld = _ldjson(page, meta.get("og:title", ""))
 
     text = ""
     if trafilatura is not None:
@@ -235,4 +256,30 @@ def _published(meta, ld, page):
         or (ld.get("datePublished") if isinstance(ld.get("datePublished"), str) else "") or ""
     if _readable_date(machine):
         return machine
-    return _text_date(page) or machine
+    return _labelled_time(page) or _clock_date(page) or _text_date(page) or machine
+
+
+def _labelled_time(page):
+    """<time datetime="2026-12-30T11:22:26Z">Published: ...</time> (Ekhon TV). Only with a publish label inside,
+    because pages also use <time> for other stories."""
+    for m in re.finditer(r"<time\b[^>]*\bdatetime=[\"']([^\"']+)[\"'][^>]*>(.{0,200})", page, re.I | re.S):
+        inside = TAG_RE.sub(" ", m.group(2).split("</time")[0]).strip()
+        if PUBLISHED_LABEL_RE.match(inside) and _readable_date(m.group(1)):
+            return m.group(1)
+    return ""
+
+
+def _clock_date(page):
+    """Date after the page's only clock icon: "১ ঘণ্টা আগে" or "১৪ ডিসেম্বর, ২০২৬" (Protidiner Sangbad, 30 Dec 2026: it
+    prints no "প্রকাশ" label, so all its news counted as undated and was thrown away). Only for pages with no <h1>
+    headline and exactly one such icon, so another site's top-bar clock is never taken as an article's date."""
+    page = SCRIPT_STYLE_RE.sub(" ", page)
+    marks = [m.end() for m in re.finditer(r"<i\b[^>]*\bfa-clock[^>]*>", page, re.I)]
+    if len(marks) != 1 or "<h1" in page.lower():
+        return ""
+    text = html.unescape(TAG_RE.sub(" ", page[marks[0]:marks[0] + 400])).replace("\xa0", " ").strip()
+    ago = parse_ago(text)
+    if ago:
+        return ago.isoformat(timespec="seconds")
+    m = TEXT_DATE_RE.match(text)
+    return _text_date("প্রকাশ: " + m.group(0)) if m else ""
