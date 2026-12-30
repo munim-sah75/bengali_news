@@ -143,7 +143,8 @@
       "id": "bonikbarta",
       "name": "বণিক বার্তা",
       "homepage": "https://bonikbarta.com",
-      "feeds": [],
+      "feeds": ["https://bonikbarta.com/sitemap.xml"],
+      "note": "30 Dec 2026: only the Bangla site's list is read; automatic search also picked its English site (en.bonikbarta.com). To undo: set feeds back to [].",
       "enabled": true
     },
     {
@@ -296,7 +297,8 @@
       "id": "dbcnews",
       "name": "ডিবিসি নিউজ",
       "homepage": "https://dbcnews.tv",
-      "feeds": [],
+      "feeds": ["https://dbcnews.tv/api/articles?per-page=30"],
+      "note": "30 Dec 2026: the news sitemap named in its robots.txt gives 404 and its homepage loads its article links later from this JSON list, so the list itself is read (its robots.txt allows everything). To undo: set feeds back to [].",
       "enabled": true
     },
     {
@@ -444,7 +446,8 @@
       "homepage": "https://www.gtvbd.com",
       "feeds": [],
       "note": "18 Dec 2026: gtvbd.com redirects to unrelated ad/spam sites (checked from a Bangladeshi connection). Left on: nothing from another site is taken (only Bangla headlines linking to gtvbd.com count), and it stays paused while it gives nothing. Not switched off, because stories already collected from it need it in this list.",
-      "enabled": true
+      "enabled": false,
+      "note": "Switched off 30 Dec 2026: gtvbd.com now sends visitors to unknown advertising sites, so nothing should be read from it. Switch on again only after its real address is known."
     },
     {
       "id": "mytv",
