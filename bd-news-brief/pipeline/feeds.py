@@ -40,6 +40,14 @@ def parse_date(s):
     return d.astimezone(timezone.utc)
 
 
+DAY_ONLY_RE = re.compile(r"\s*\d{4}-\d{2}-\d{2}\s*$")
+
+
+def day_only(s):
+    """True for a date without a clock time ("2026-12-30"). It is read as 12:00 AM, which is not the real time."""
+    return bool(DAY_ONLY_RE.match(s or ""))
+
+
 # "৪ মিনিট আগে" / "২ ঘণ্টা আগে" / "১ দিন আগে": how long ago something was published
 AGO_RE = re.compile(r"([0-9০-৯]{1,3})\s*(সেকেন্ড|মিনিট|ঘণ্টা|ঘন্টা|দিন)\s*আগে")
 AGO_SECONDS = {"সেকেন্ড": 1, "মিনিট": 60, "ঘণ্টা": 3600, "ঘন্টা": 3600, "দিন": 86400}
@@ -133,19 +141,23 @@ def parse_feed(text):
                 continue
             news = _child(u, "news")
             title, pub, kw = "", None, ""
+            raw = ""
             if news is not None:
                 title = _text(news, "title")
-                pub = parse_date(_text(news, "publication_date"))
+                raw = _text(news, "publication_date")
+                pub = parse_date(raw)
                 kw = _text(news, "keywords")
             lastmod_only = pub is None
-            pub = pub or parse_date(_text(u, "lastmod"))
+            if pub is None:
+                raw = _text(u, "lastmod")
+                pub = parse_date(raw)
             img, cap = "", ""
             im = _child(u, "image")
             if im is not None:
                 img, cap = _text(im, "loc"), _text(im, "caption") or _text(im, "title")
             items.append(dict(url=loc, title=html.unescape(title), published=pub, image=img,
                               image_caption=html.unescape(cap), keywords=html.unescape(kw), description="",
-                              lastmod_only=lastmod_only))
+                              lastmod_only=lastmod_only, day_only=pub is not None and day_only(raw)))
         return items, []
 
     if kind == "rss" or kind == "rdf":
@@ -168,6 +180,7 @@ def parse_feed(text):
                 img = m.group(1) if m else ""
             items.append(dict(url=link, title=strip_html(_text(it, "title")),
                               published=parse_date(_text(it, "pubdate") or _text(it, "date")),
+                              day_only=day_only(_text(it, "pubdate") or _text(it, "date")),
                               image=img, image_caption="", keywords=_text(it, "category"),
                               description=strip_html(desc_raw)[:600]))
         return items, []

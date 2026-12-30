@@ -172,6 +172,57 @@ def coverage(state, c):
 
 
 # ---------------------------------------------------------------- 1. collect
+def rough_time(a):
+    """True when the outlet gave only a date, so the stored clock time is not the real publish time.
+    (Articles saved before 31 Dec 2026 have no mark; theirs is exactly 12:00 AM Bangladesh time.)"""
+    return bool(a.get("day_only")) or ("day_only" not in a and a["published"].endswith("T18:00:00Z"))
+
+
+def timed(state, c):
+    """The story's articles whose publish time can be trusted; all of them if none can.
+    Until 31 Dec 2026 a site giving only a date counted as 12:00 AM, and one such article moved the whole story there:
+    a Japan earthquake reported at 1:24 PM was shown as 12:00 AM, far down the list (66 of 302 big stories that day)."""
+    arts, us = state["articles"], c["articles"]
+    dated = [u for u in us if arts[u].get("dated", True)] or us
+    return [u for u in dated if not rough_time(arts[u])] or dated
+
+
+def story_key(url):
+    """The part of a link up to its article number: /sports/290848/headline... and /sports/290848/ are one article."""
+    m = re.match(r"https?://(?:www\.)?([^/]+(?:/[^/]+)*?/(?!20\d{6}/)\d{5,})(?:/|$)", url or "")
+    return m.group(1) if m else url
+
+
+def fix_times(items, src, state, info, now):
+    """Make the times a site gives usable (31 Dec 2026):
+    1. clock_fix_hours in sources.json: a site that writes Bangladesh time but labels it UTC looked 6 hours in the
+       future, so its news waited 5 hours (ডেইলি বাংলাদেশ, নিউজবাংলা২৪); আমার সংবাদ does the opposite.
+    2. The same article in two of the site's lists: take the list that has the clock time.
+    3. Only a date: a new article appeared after our last good visit, so that visit's time is used, never 12:00 AM."""
+    shift = timedelta(hours=src.get("clock_fix_hours", 0))
+    exact = {}
+    for it in items:
+        if it["published"] and not it.get("day_only") and not it.get("from_home"):
+            it["published"] += shift
+            if not it.get("lastmod_only"):
+                exact[story_key(it["url"])] = it["published"]
+    last_ok = parse_iso(info.get("last_ok"))
+    for it in items:
+        if not it.get("day_only"):
+            continue
+        t = exact.get(story_key(it["url"]))
+        if t and t <= now + timedelta(minutes=10):
+            it["published"], it["day_only"], it["lastmod_only"] = t, False, False
+            continue
+        end = it["published"] + timedelta(hours=24) - timedelta(seconds=1)
+        if last_ok and it["published"] < last_ok <= end and it["url"] not in state["articles"]:
+            it["published"] = min(last_ok, now)
+    late = sum(1 for it in items if it["published"] and it["published"] > now + timedelta(hours=1))
+    if late >= 3:
+        print(f"  ! {src['id']}: {late} articles have a time in the future; its clock label looks wrong "
+              "(see clock_fix_hours in sources.json)")
+
+
 def collect(sources, state, now, report):
     first_run = not state["articles"]
     window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
@@ -212,6 +263,7 @@ def collect(sources, state, now, report):
         for it in items:
             it["link"] = it["url"]  # as the site writes it: shown and shared in the app (readable Bangla stays Bangla)
             it["url"] = net.canon_url(it["url"])  # one spelling per link: the same article is never "new" twice
+        fix_times(items, src, state, info, now)
         # keep recent, unique, newsy items
         home_path = urllib.parse.urlsplit(src["homepage"]).path.rstrip("/")
         seen, keep = set(), []
@@ -222,7 +274,8 @@ def collect(sources, state, now, report):
                 continue  # e.g. only /bengali on bbc.com
             if it["title"] and not has_bangla(it["title"]):
                 continue  # English editions
-            if ((it["published"] is None or it.get("lastmod_only")) and it["url"] in state.get("seen", {})
+            if ((it["published"] is None or it.get("lastmod_only") or it.get("day_only"))
+                    and it["url"] in state.get("seen", {})
                     and it["url"] not in state["articles"]):
                 # Undated homepage link, or sitemap link with only a "last changed" time, already handled earlier:
                 # its page showed an old date (or it already left the app after 36 h). Not read again every run.
@@ -302,6 +355,7 @@ def collect(sources, state, now, report):
                         "section": feeds.section_from_url(it["url"]), "cluster": None, "dated": it["dated"],
                         "link": it.get("link") if it.get("link") != it["url"] else None,
                         "date_checked": it.get("date_checked", False),
+                        "day_only": bool(it.get("day_only")),
                     }
                     new_urls.append(it["url"])
                     added += 1
@@ -407,7 +461,7 @@ def check_dates(items, state, now, cutoff, limit=30, stats=None, local_dates=Fal
         if d and local_dates and re.search(r"(Z|[+-]00:?00)$", (ex.get("published") or "").strip()):
             d -= timedelta(hours=6)
         if d and cutoff <= d.timestamp() <= now.timestamp() + 3600:
-            it["published"], it["dated"] = d, True
+            it["published"], it["dated"], it["day_only"] = d, True, False
             if not it.get("image") and ex.get("image"):
                 it["image"] = ex["image"]
             out.append(it)
@@ -457,6 +511,39 @@ def recheck_undated(state, now, limit=None):
 
 
 # ---------------------------------------------------------------- 2. group
+# Earthquakes (31 Dec 2026): headlines about two different quakes look almost the same, so a new quake joined the
+# older one's story and never got its own brief. In a test on real data, 2 of 5 headlines of the 24 Dec Dhaka quake
+# would have joined the Japan quake's story. To undo: make same_quake() always return True.
+QUAKE_RE = re.compile("ভূমিকম্প|ভুমিকম্প|ভূকম্প|ভুকম্প|আফটারশক")
+QUAKE_HOME_RE = re.compile("ঢাকা|রাজধানী|বাংলাদেশ|সারাদেশ|সারা দেশ|(?<![\u0980-\u09FF])দেশ(?![\u0980-\u09FF])|"
+                           "(?<![\u0980-\u09FF])দেশের|দেশজুড়ে|সিলেট|চট্টগ্রাম|রংপুর|রাজশাহী|ময়মনসিংহ|ময়মনসিংহ|খুলনা|"
+                           "বরিশাল|নরসিংদী|নেত্রকোনা|সুনামগঞ্জ|কক্সবাজার|গাজীপুর|টাঙ্গাইল|বান্দরবান")
+QUAKE_HOURS = 3  # a quake felt in Bangladesh joins only a story that began at most this many hours earlier (a quake
+                 # abroad is reported by our outlets over many hours, so it has no such limit)
+
+
+def same_quake(state, c, title, t):
+    """May this headline join this story? Always yes unless it is about an earthquake."""
+    if not QUAKE_RE.search(title):
+        return True
+    heads = [state["articles"][u]["title"] for u in c["articles"]]
+    quakes = [h for h in heads if QUAKE_RE.search(h)]
+    if len(quakes) * 2 < len(heads):
+        return False  # a story about something else
+    at_home = sum(1 for h in quakes if QUAKE_HOME_RE.search(h)) * 2 > len(quakes)
+    if bool(QUAKE_HOME_RE.search(title)) != at_home:
+        return False
+    first = min(parse_iso(state["articles"][u]["published"]).timestamp() for u in timed(state, c))
+    return not at_home or abs(t - first) <= QUAKE_HOURS * 3600
+
+
+def quake_note(state, c):
+    """For the AI editor: when an earthquake story was first reported, so it can tell two quakes apart."""
+    if not any(QUAKE_RE.search(state["articles"][u]["title"]) for u in c["articles"]):
+        return ""
+    return " [first reported " + bd_time(min(parse_iso(state["articles"][u]["published"]) for u in timed(state, c))) + "]"
+
+
 def group(state, new_urls):
     arts, clusters = state["articles"], state["clusters"]
     idx = textsim.Index([a["title"] for a in arts.values()])
@@ -478,7 +565,8 @@ def group(state, new_urls):
         best, best_s = None, 0.0
         for cid, cen in cents.items():
             s = textsim.cosine(v, cen)
-            if s > best_s and abs(latest(clusters[cid]) - t) < 30 * 3600:
+            if (s > best_s and abs(latest(clusters[cid]) - t) < 30 * 3600
+                    and (s < config.CLUSTER_THRESHOLD or same_quake(state, clusters[cid], a["title"], t))):
                 best, best_s = cid, s
         if best is not None and best_s >= config.CLUSTER_THRESHOLD:
             clusters[best]["articles"].append(u)
@@ -568,7 +656,8 @@ and EXISTING STORIES already in the app. For every NEW item return:
   or app launch, exam results or admission news are real news (usually 4-7), not gossip.
   "outlets" = how many different portals covered it. More outlets usually means more important.
 - same_as: the id (Nxx or Exx) of another item about the SAME specific event (same accident, same match,
-  same announcement), otherwise "". Same topic is not enough; it must be the same event.
+  same announcement), otherwise "". Same topic is not enough; it must be the same event. Two earthquakes in
+  different places, or felt at different times, are different events; a later report on one earthquake is not.
 Return one object per NEW item."""
 
 
@@ -639,7 +728,7 @@ def run_editor(state, ai, backup=None):
     existing = [cid for cid, c in clusters.items() if c.get("brief")]
     existing.sort(key=lambda cid: clusters[cid].get("summarized_at", ""), reverse=True)
     emap = {f"E{i}": cid for i, cid in enumerate(existing[:300], 1)}
-    elines = [f"{eid} | {clusters[cid]['brief']['headline']}" for eid, cid in emap.items()]
+    elines = [f"{eid} | {clusters[cid]['brief']['headline']}{quake_note(state, clusters[cid])}" for eid, cid in emap.items()]
 
     schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
         "id": {"type": "STRING"},
@@ -671,7 +760,8 @@ def run_editor(state, ai, backup=None):
         ex = elines if r_["all_existing"] else elines[:60]  # small backups get a shorter list (per-minute token limit)
         nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
         nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
-                  + " / ".join(titles_of(state, clusters[cid])) for nid, cid in nmap.items()]
+                  + " / ".join(titles_of(state, clusters[cid])) + quake_note(state, clusters[cid])
+                  for nid, cid in nmap.items()]
         prompt = ("EXISTING STORIES:\n" + ("\n".join(ex) or "(none)")
                   + "\n\nNEW ITEMS:\n" + "\n".join(nlines))
         result = client.json(system, prompt, schema, temperature=0.1)
@@ -828,8 +918,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     redo_quoted_fallbacks(state)
 
     def first_time(c):
-        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
-        return min(parse_iso(arts[u]["published"]) for u in dated)
+        return min(parse_iso(arts[u]["published"]) for u in timed(state, c))
 
     def age_h(c):
         return (now - first_time(c)).total_seconds() / 3600
@@ -953,6 +1042,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 ex = pages.get(u) or {}
                 body = (ex.get("text") or ex.get("description") or "").strip()[:chars]
                 when = bd_time(parse_iso(arts[u]["published"])) if arts[u].get("dated", True) else "unknown"
+                if rough_time(arts[u]):
+                    when = when.rsplit(",", 1)[0]  # only the day is known
                 parts.append(f"Outlet: {sources_by_id[arts[u]['source']]['name']}\nPublished: {when}\n"
                              f"Headline: {arts[u]['title']}\nText: {body or '(headline only)'}")
             if not any("Text: (headline only)" not in p for p in parts) and len(parts) < 2:
@@ -1935,8 +2026,7 @@ def build_output(state, sources_by_id, now):
         if not c.get("brief"):
             continue
         primary, image = pick_image(state, c, sources_by_id, fit_scores(state, c, idx), stand_ins)
-        dated = [u for u in c["articles"] if arts[u].get("dated", True)] or c["articles"]
-        times = sorted(parse_iso(arts[u]["published"]) for u in dated)
+        times = sorted(parse_iso(arts[u]["published"]) for u in timed(state, c))
         last = max(parse_iso(arts[u]["published"]) for u in c["articles"])
         srcs, seen = [], set()
         for u in ([primary] if primary else []) + sorted(c["articles"], key=lambda u: arts[u]["published"]):
