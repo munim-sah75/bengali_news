@@ -358,6 +358,8 @@
       "name": "ডেইলি বাংলাদেশ",
       "homepage": "https://www.daily-bangladesh.com",
       "feeds": [],
+      "clock_fix_hours": -6,
+      "note_clock": "31 Dec 2026: its lists write Bangladesh time but label it UTC (a story its page shows at 19:20 is given as 19:20+00:00), so its news looked 6 hours in the future and reached the app about 5 hours late. To undo: remove clock_fix_hours.",
       "enabled": true
     },
     {
@@ -409,6 +411,8 @@
       "name": "নিউজবাংলা২৪",
       "homepage": "https://www.newsbangla24.com",
       "feeds": [],
+      "clock_fix_hours": -6,
+      "note_clock": "31 Dec 2026: its RSS writes Bangladesh time but labels it GMT, so its news reached the app about 5 hours late. Its sitemap gives only the date. To undo: remove clock_fix_hours.",
       "enabled": true
     },
     {
@@ -602,6 +606,8 @@
       "homepage": "https://www.amarsangbad.com",
       "feeds": ["https://www.amarsangbad.com/sitemaps/news-sitemap.xml"],
       "note": "Added 18 Dec 2026. Read from its news sitemap (headlines and times). Homepage links were also read at first, but undated homepage links sort before dated sitemap stories and filled all 80 places, so the first run got 0 (18 Dec 2026, 11:10 PM); removed.",
+      "clock_fix_hours": 6,
+      "note_clock": "31 Dec 2026: its sitemap writes UTC time but labels it Bangladesh time (+06:00), so every story looked 6 hours old. To undo: remove clock_fix_hours.",
       "enabled": true
     },
     {
