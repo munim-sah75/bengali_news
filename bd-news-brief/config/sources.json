@@ -499,7 +499,7 @@
       "id": "khaborerkagoj",
       "name": "খবরের কাগজ",
       "homepage": "https://www.khaborerkagoj.com",
-      "feeds": [],
+      "feeds": ["homepage:https://www.khaborerkagoj.com/"], "note": "30 Dec 2026: locked to the links on its homepage, which worked until the saved state was lost on 29 Dec; the automatic search then picked its news-sitemap.xml, which gives 0 news. Homepage links must pass the date check. To undo: set feeds back to [].",
       "enabled": true
     },
     {
