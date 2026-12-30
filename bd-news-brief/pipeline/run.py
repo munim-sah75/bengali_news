@@ -28,6 +28,9 @@ from datetime import datetime, timedelta, timezone
 from . import config, extract, feeds, llm, net, textsim
 
 STATE_VERSION = 1
+STATE_RETRY_WAITS = (0, 10, 20, 30)   # seconds before each try at loading the saved state
+STATE_MAX_BYTES = 80_000_000          # the saved state holds 7 days of briefs, so it is far bigger than a news page
+START_FRESH = False                   # True for ONE run only if you want to forget everything and start again
 BRIEF_VERSION = 3  # bump to rewrite existing briefs in the new style (see brief_outdated for what 3 rewrites)
 # relative day words: right only on the day they were written, so briefs name the day and date instead
 RELATIVE_DAY_RE = re.compile(r"(?<![\u0980-\u09FF])(আজ|আজকে|আজকের|গতকাল|গতকালের|আগামীকাল|আগামীকালের|পরশু)(?![\u0980-\u09FF])")
@@ -112,20 +115,38 @@ def load_state(args):
     url = os.environ.get("STATE_URL", "").strip()
     if not url:
         return empty_state()
-    status, text = net.fetch(url, check_robots=False)
-    if status == 200:
-        try:
-            st = json.loads(text)
-            if st.get("version") == STATE_VERSION:
-                return st
-        except ValueError:
-            pass
-        print("Previous state unreadable; starting fresh.")
+    # 30 Dec 2026: on 29 Dec at 10 PM one bad download of this file made the run start from nothing, which lost the
+    # 7-day search history, the AI counters and every source's record. Now it tries again, and if it still cannot
+    # read the file it STOPS: the site keeps the last good news and the next run tries again.
+    if START_FRESH:
+        print("START_FRESH is on: starting with an empty state.")
         return empty_state()
-    if status == 404:
-        print("No previous state found (first run).")
+    host = urllib.parse.urlsplit(url).netloc
+    problem = ""
+    for i, wait in enumerate(STATE_RETRY_WAITS):
+        if wait:
+            print(f"  ! saved state: {problem}; trying again in {wait}s")
+            time.sleep(wait)
+        net._host_fails.pop(host, None)  # our own site: never skip it like a news site that does not answer
+        status, text = net.fetch(url if not i else f"{url}?try={i}-{int(time.time())}",
+                                 timeout=60, max_bytes=STATE_MAX_BYTES, check_robots=False)
+        if status == 200:
+            try:
+                st = json.loads(text)
+                if st.get("version") == STATE_VERSION:
+                    print(f"Saved state loaded ({len(text.encode('utf-8')) / 1e6:.1f} MB, "
+                          f"{len(st.get('past', {}))} briefs in the search history)")
+                    return st
+                problem = "it has a different version number"
+            except ValueError:
+                problem = f"it arrived incomplete ({len(text)} characters)"
+        else:
+            problem = f"HTTP {status}"
+    if status == 404 and net.fetch(url.rsplit("/", 1)[0] + "/news.json", check_robots=False)[0] == 404:
+        print("No previous state found (first run).")  # nothing at all is published yet
         return empty_state()
-    sys.exit(f"Could not load previous state from {url} (HTTP {status}); stopping so good data is not replaced.")
+    sys.exit(f"Could not load previous state from {url} ({problem}); stopping so good data is not replaced. "
+             "The next run tries again.")
 
 
 def prune(state, now):
