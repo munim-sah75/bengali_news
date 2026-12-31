@@ -1,1 +1,5 @@
 • New way to sort: "পুরোনো খবর আগে" in the menu shows the oldest stories in the feed first, to catch up on what you missed.
+• Go to any story by its number: tap the counter at the top (15 / 600) and type a number. A button takes you back to where you were, and stays for 3 swipes.
+• Back from a category or আজকের খেলা now returns to all news, at the story you left. Before, it closed the app.
+• Earthquake banner: after an earthquake in or near Bangladesh, the app shows the place, magnitude and time (source: US Geological Survey). It is not a warning before shaking.
+• New app colour: গোলাপি (Settings → কাস্টমাইজেশন).
