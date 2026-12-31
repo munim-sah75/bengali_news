@@ -17,7 +17,7 @@ META_RE = re.compile(r"<meta\s+[^>]*>", re.I)
 ATTR_RE = re.compile(r"([a-zA-Z:_-]+)\s*=\s*(\"[^\"]*\"|'[^']*')")
 LDJSON_RE = re.compile(r"<script[^>]+application/ld\+json[^>]*>(.*?)</script>", re.I | re.S)
 JUNK_LINES = ("আরও পড়ুন", "আরও পড়ুন", "আরো পড়ুন", "আরো পড়ুন", "বিজ্ঞাপন", "সংশ্লিষ্ট খবর",
-              "ফেসবুক পেজে", "ইউটিউব চ্যানেল", "গুগল নিউজ", "Read more", "Advertisement")
+              "ফেসবুক পেজে", "ইউটিউব চ্যানেল", "গুগল নিউজ", "Read more", "READ MORE", "Also read", "ALSO READ", "Also Read", "Advertisement")
 
 
 def _meta(page):

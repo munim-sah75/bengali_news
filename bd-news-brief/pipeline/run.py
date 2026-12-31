@@ -241,6 +241,9 @@ def next_try(info, now):
     return now + timedelta(hours=6 if down_h < 24 else 24 if down_h < 72 else 72)
 
 
+ENGLISH_FIRST_HOURS = 4  # how far back a newly added English newspaper is read the first time
+
+
 def collect(sources, state, now, report):
     first_run = not state["articles"]
     window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
@@ -274,7 +277,7 @@ def collect(sources, state, now, report):
                 # feeds that worked before instead of forgetting them
                 urls = list(info["good_urls"])
                 notes = notes + ["using the feeds that worked before"]
-            keepers = {k: info[k] for k in ("good_urls", "last_ok", "down_since") if k in info}
+            keepers = {k: info[k] for k in ("good_urls", "last_ok", "down_since", "joined") if k in info}
             info = {"urls": urls, "checked_at": iso(now), "empty_runs": 0, **keepers}
         if src.get("feeds"):
             info["urls"] = list(src["feeds"])
@@ -287,14 +290,22 @@ def collect(sources, state, now, report):
         fix_times(items, src, state, info, now)
         # keep recent, unique, newsy items
         home_path = urllib.parse.urlsplit(src["homepage"]).path.rstrip("/")
+        english = src.get("lang") == "en"  # an English newspaper: its briefs are written in Bangla by the AI
+        since = cutoff
+        if english:
+            # A new English newspaper starts with its last hours only: the day's older news is already in the app
+            # from Bangla outlets, and would come in twice.
+            if items:
+                info.setdefault("joined", iso(now))
+            since = max(cutoff, parse_iso(info.get("joined") or iso(now)).timestamp() - ENGLISH_FIRST_HOURS * 3600)
         seen, keep = set(), []
         for it in items:
             if it["url"] in seen or skip_url(it["url"]):
                 continue
             if home_path and not urllib.parse.urlsplit(it["url"]).path.startswith(home_path):
                 continue  # e.g. only /bengali on bbc.com
-            if it["title"] and not has_bangla(it["title"]):
-                continue  # English editions
+            if it["title"] and not has_bangla(it["title"]) and not english:
+                continue  # English editions of Bangla portals
             if ((it["published"] is None or it.get("lastmod_only") or it.get("day_only"))
                     and it["url"] in state.get("seen", {})
                     and it["url"] not in state["articles"]):
@@ -304,7 +315,7 @@ def collect(sources, state, now, report):
                 continue
             seen.add(it["url"])
             pub = it["published"] or now
-            if pub.timestamp() < cutoff or pub.timestamp() > now.timestamp() + 3600:
+            if pub.timestamp() < since or pub.timestamp() > now.timestamp() + 3600:
                 continue
             it["dated"] = it["published"] is not None and not it.get("lastmod_only")
             it["published"] = pub
@@ -323,7 +334,7 @@ def collect(sources, state, now, report):
             ex = extract.extract(net.get(it["url"]))
             it["title"], it["image"] = drop_site_name(ex["title"], src), it["image"] or ex["image"]
         # no headline found, or an English one (headlines read from the page were not checked before 30 Dec 2026)
-        keep = [i for i in keep if has_bangla(i["title"] or "") or i["url"] in state["articles"]]
+        keep = [i for i in keep if has_bangla(i["title"] or "") or (english and i["title"]) or i["url"] in state["articles"]]
         info["empty_runs"] = 0 if answered else info.get("empty_runs", 0) + 1
         if answered:
             # working: back to every run
@@ -532,10 +543,12 @@ def recheck_undated(state, now, limit=None):
 # Earthquakes (31 Dec 2026): headlines about two different quakes look almost the same, so a new quake joined the
 # older one's story and never got its own brief. In a test on real data, 2 of 5 headlines of the 24 Dec Dhaka quake
 # would have joined the Japan quake's story. To undo: make same_quake() always return True.
-QUAKE_RE = re.compile("ভূমিকম্প|ভুমিকম্প|ভূকম্প|ভুকম্প|আফটারশক")
+QUAKE_RE = re.compile(r"ভূমিকম্প|ভুমিকম্প|ভূকম্প|ভুকম্প|আফটারশক|\b(?:earthquakes?|quakes?|tremors?|aftershocks?)\b", re.I)
 QUAKE_HOME_RE = re.compile("ঢাকা|রাজধানী|বাংলাদেশ|সারাদেশ|সারা দেশ|(?<![\u0980-\u09FF])দেশ(?![\u0980-\u09FF])|"
                            "(?<![\u0980-\u09FF])দেশের|দেশজুড়ে|সিলেট|চট্টগ্রাম|রংপুর|রাজশাহী|ময়মনসিংহ|ময়মনসিংহ|খুলনা|"
-                           "বরিশাল|নরসিংদী|নেত্রকোনা|সুনামগঞ্জ|কক্সবাজার|গাজীপুর|টাঙ্গাইল|বান্দরবান")
+                           "বরিশাল|নরসিংদী|নেত্রকোনা|সুনামগঞ্জ|কক্সবাজার|গাজীপুর|টাঙ্গাইল|বান্দরবান|"
+                           "(?i:\\b(?:Dhaka|Bangladesh|Sylhet|Chattogram|Chittagong|Rangpur|Rajshahi|Mymensingh|Khulna|"
+                           "Barishal|Narsingdi|Netrokona|Netrakona|Sunamganj|Cox's Bazar|Gazipur|Tangail|Bandarban)\\b)")
 QUAKE_HOURS = 3  # a quake felt in Bangladesh joins only a story that began at most this many hours earlier (a quake
                  # abroad is reported by our outlets over many hours, so it has no such limit)
 
@@ -566,11 +579,19 @@ def group(state, new_urls):
     arts, clusters = state["articles"], state["clusters"]
     idx = textsim.Index([a["title"] for a in arts.values()])
     cents = {}
-    for cid, c in clusters.items():
+
+    def centre(c):
+        """What a story is about, for comparing headlines. A story known only from English newspapers also gets its
+        Bangla brief's headline, so a Bangla outlet's later report finds it (the two scripts share no letters)."""
         cen = {}
         for u in c["articles"]:
             textsim.add_into(cen, idx.vec(arts[u]["title"]))
-        cents[cid] = textsim.normalized(cen)
+        if c.get("brief") and not any(has_bangla(arts[u]["title"]) for u in c["articles"]):
+            textsim.add_into(cen, idx.vec(c["brief"]["headline"]))
+        return textsim.normalized(cen)
+
+    for cid, c in clusters.items():
+        cents[cid] = centre(c)
 
     def latest(c):
         return max(parse_iso(arts[u]["published"]).timestamp() for u in c["articles"])
@@ -588,10 +609,7 @@ def group(state, new_urls):
                 best, best_s = cid, s
         if best is not None and best_s >= config.CLUSTER_THRESHOLD:
             clusters[best]["articles"].append(u)
-            cen = {}
-            for m in clusters[best]["articles"]:
-                textsim.add_into(cen, idx.vec(arts[m]["title"]))
-            cents[best] = textsim.normalized(cen)
+            cents[best] = centre(clusters[best])
             a["cluster"] = best
             joined += 1
         else:
@@ -676,6 +694,8 @@ and EXISTING STORIES already in the app. For every NEW item return:
 - same_as: the id (Nxx or Exx) of another item about the SAME specific event (same accident, same match,
   same announcement), otherwise "". Same topic is not enough; it must be the same event. Two earthquakes in
   different places, or felt at different times, are different events; a later report on one earthquake is not.
+  Some NEW items have English headlines. Look for the same event among the Bangla headlines too (names, places and
+  numbers are the best clue) and give its id; the language makes no difference.
 Return one object per NEW item."""
 
 
@@ -733,6 +753,9 @@ def handed_over(ai, backup, client):
     return nxt is not None and nxt is not client
 
 
+ENGLISH_EXISTING = 900  # stories in the app shown to the editor next to English headlines (300 for Bangla ones)
+
+
 def run_editor(state, ai, backup=None):
     clusters = state["clusters"]
     todo = [cid for cid, c in clusters.items()
@@ -745,8 +768,20 @@ def run_editor(state, ai, backup=None):
         return
     existing = [cid for cid, c in clusters.items() if c.get("brief")]
     existing.sort(key=lambda cid: clusters[cid].get("summarized_at", ""), reverse=True)
-    emap = {f"E{i}": cid for i, cid in enumerate(existing[:300], 1)}
+    # An English headline cannot be matched with Bangla ones by its letters, only by the editor. So English stories go
+    # last, in a request of their own that shows the editor more of the stories already in the app.
+    def is_english(cid):
+        return not any(has_bangla(state["articles"][u]["title"]) for u in clusters[cid]["articles"])
+    english = [cid for cid in todo if is_english(cid)]
+    todo = [cid for cid in todo if cid not in set(english)] + english
+    first_english = len(todo) - len(english)
+    emap = {f"E{i}": cid for i, cid in enumerate(existing[:ENGLISH_EXISTING if english else 300], 1)}
     elines = [f"{eid} | {clusters[cid]['brief']['headline']}{quake_note(state, clusters[cid])}" for eid, cid in emap.items()]
+    # this run's new Bangla stories have no brief yet: the English request gets their outlets' headlines too
+    fresh = {f"E{len(emap) + i}": cid for i, cid in enumerate(todo[:first_english] if english else [], 1)
+             if not clusters[cid].get("brief")}
+    flines = [f"{eid} | {' / '.join(titles_of(state, clusters[cid], 1))}{quake_note(state, clusters[cid])}" for eid, cid in fresh.items()]
+    emap.update(fresh)
 
     schema = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
         "id": {"type": "STRING"},
@@ -774,8 +809,13 @@ def run_editor(state, ai, backup=None):
             print(f"  Gemini is out; {r_['name']} judges the newest headlines")
             announced = client
         size = r_["ed_batch"]
+        if pos < first_english < pos + size:
+            size = first_english - pos  # the Bangla headlines end here; the English ones get their own request
         batch, pos = todo[pos:pos + size], pos + size
-        ex = elines if r_["all_existing"] else elines[:60]  # small backups get a shorter list (per-minute token limit)
+        for_english = pos > first_english
+        ex = (flines if for_english else []) + (elines if for_english else elines[:300])
+        if not r_["all_existing"]:
+            ex = ex[:60]  # small backups get a shorter list (per-minute token limit)
         nmap = {f"N{i}": cid for i, cid in enumerate(batch, 1)}
         nlines = [f"{nid} | outlets:{coverage(state, clusters[cid])} | section:{main_section(state, clusters[cid])} | "
                   + " / ".join(titles_of(state, clusters[cid])) + quake_note(state, clusters[cid])
@@ -864,6 +904,10 @@ Each STORY has excerpts from one to three news portals reporting the same event.
   weekday and date instead, e.g. "বৃহস্পতিবার (১০ ডিসেম্বর)". If an excerpt's weekday and date disagree, trust the date.
 - Numbers: copy every number, amount, price and figure exactly as the excerpt writes it, in digits (e.g.
   "২ লাখ ৬ হাজার ৮০৩ টাকা"). Never write a number in words, and never round, add up or convert numbers.
+- English excerpts: some portals write in English. The brief is always in Bangla: translate the meaning in natural
+  newspaper Bangla, not word by word. Write names of people, places, parties and offices the way Bangla newspapers do.
+  Numbers written in English words become digits ("fourteen" → ১৪). crore = কোটি, lakh = লাখ, thousand = হাজার;
+  keep million and billion as মিলিয়ন and বিলিয়ন ("2.5 billion" → ২.৫ বিলিয়ন).
 - category: one of {cats}
 - skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery), or if
   the excerpts give no actual news at all (only a headline, a section or topic page, a list of links). Never write
@@ -875,8 +919,8 @@ def build_excerpts(state, cid, sources_by_id):
     c = state["clusters"][cid]
     arts = state["articles"]
     picked, seen_src = [], set()
-    # earliest reporting first, one article per outlet
-    for u in sorted(c["articles"], key=lambda u: arts[u]["published"]):
+    # earliest reporting first, one article per outlet; English newspapers only fill places Bangla outlets leave free
+    for u in sorted(c["articles"], key=lambda u: (not has_bangla(arts[u]["title"]), arts[u]["published"])):
         s = arts[u]["source"]
         if s in seen_src:
             continue
@@ -1112,10 +1156,17 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 c["brief_failed"] = c.get("brief_failed", 0) + 1
                 continue
             if not has_bangla(headline):
-                headline = titles_of(state, c, 1)[0]
+                headline = next((t for t in titles_of(state, c, 99) if has_bangla(t)), "")
+                if not headline:  # only English outlets: no Bangla headline to fall back on; tried again next run
+                    c["brief_failed"] = c.get("brief_failed", 0) + 1
+                    continue
             source_text = " ".join(arts[u]["title"] + " " + ((pages.get(u) or {}).get("text") or "") + " "
                                    + ((pages.get(u) or {}).get("description") or "") for u in picks[cid])
-            bad = number_problems(headline + " " + summary, source_text)
+            in_english = " ".join(arts[u]["title"] + " " + ((pages.get(u) or {}).get("text") or "") + " "
+                                  + ((pages.get(u) or {}).get("description") or "")
+                                  for u in picks[cid] if not has_bangla(arts[u]["title"]))
+            also = english_numbers(in_english)
+            bad = number_problems(headline + " " + summary, source_text, also)
             # small numbers (up to 99) on the 2nd try are let through: an outlet may write them in words
             if bad and not (c.get("number_try") == 1 and all(x.isdigit() and int(x) < 100 for x in bad)):
                 number_n += 1
@@ -1127,7 +1178,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                     old_b = c.get("brief") or {}
                     if old_b and (spelled_amounts(old_b.get("headline", "") + " " + old_b.get("summary", ""))
                                   or number_problems(old_b.get("headline", "") + " " + old_b.get("summary", ""),
-                                                     source_text)):
+                                                     source_text, also)):
                         c.pop("brief")  # the brief shown so far has doubtful numbers too: the story is taken out
                     number_dropped += 1
                 else:
@@ -1248,6 +1299,8 @@ def off_topic(headline, outlet_titles):
     Never true when an outlet headline is missing or not in Bangla (nothing to compare with)."""
     mine = headline_words(headline)
     titles = [t for t in outlet_titles if t]
+    if any(has_bangla(t) for t in titles):
+        titles = [t for t in titles if has_bangla(t)]  # an English newspaper in the story does not switch the check off
     if not mine or not titles or not all(has_bangla(t) for t in titles):
         return False
     return not any(same_word(a, b) for t in titles for b in headline_words(t) for a in mine)
@@ -1350,10 +1403,77 @@ def spelled_amounts(text):
     return found
 
 
-def number_problems(brief_text, source_text):
+EN_ONES = {w: i for i, w in enumerate("""zero one two three four five six seven eight nine ten eleven twelve thirteen
+fourteen fifteen sixteen seventeen eighteen nineteen""".split())}
+EN_TENS = {w: i * 10 for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)}
+EN_UNITS = {"hundred": 100, "thousand": 10**3, "k": 10**3, "lakh": 10**5, "lakhs": 10**5, "lac": 10**5, "lacs": 10**5,
+            "million": 10**6, "mn": 10**6, "m": 10**6, "crore": 10**7, "crores": 10**7, "cr": 10**7,
+            "billion": 10**9, "bn": 10**9, "b": 10**9, "trillion": 10**12, "tn": 10**12}
+EN_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9.])(?:US|Tk|BDT|Rs)?[ .$€£৳]*(\d[\d,]*(?:\.\d+)?)(?:[ -]?([A-Za-z]+))?")
+
+
+def bangla_ways(value):
+    """The digits a Bangla newspaper may use for an amount: 61000000000 is "৬ হাজার ১০০ কোটি" as well as "৬,১০০ কোটি"."""
+    out = [str(int(value))]
+    for name, unit in (("কোটি", 10**7), ("লাখ", 10**5), ("হাজার", 10**3)):
+        if value < unit:
+            continue
+        n = value / unit
+        out.append(f"{round(n, 4):f}".rstrip("0").rstrip(".") + " " + name)  # 2.5 কোটি
+        whole, rest = divmod(int(value), unit)
+        big = [str(whole)]
+        if name == "কোটি" and whole >= 1000:
+            t, h = divmod(whole, 1000)
+            big.append(f"{t} হাজার" + (f" {h}" if h else ""))
+            if whole >= 10**5:
+                l, t = divmod(whole, 10**5)
+                big.append(f"{l} লাখ" + (f" {t // 1000} হাজার" if t >= 1000 else "") + (f" {t % 1000}" if t % 1000 else ""))
+        tail = ""
+        for n2, u2 in (("লাখ", 10**5), ("হাজার", 10**3)):
+            if u2 < unit and rest >= u2:
+                tail, rest = tail + f" {rest // u2} {n2}", rest % u2
+        out += [f"{b} {name}{tail}" + (f" {rest}" if rest else "") for b in big]
+    return out
+
+
+def english_numbers(text):
+    """Every amount in an English article, in all the ways a Bangla brief may write it (for number_problems):
+    "Tk 6,100 crore", "2.5 million", "1,437cr", "fourteen", "twenty-five", "three lakh"."""
+    values = set()
+    for m in EN_NUMBER_RE.finditer(text or ""):
+        unit = EN_UNITS.get((m.group(2) or "").lower())
+        v = float(m.group(1).replace(",", "") or 0)
+        values.add(v)
+        if unit:
+            second = re.match(r"\s*(crores?|cr)\b", text[m.end():], re.I)  # "1.2 lakh crore"
+            values.add(v * unit)
+            if second:
+                values.add(v * unit * 10**7)
+    small, total, used = 0, 0, False
+    for w in re.findall(r"[a-z]+|[^a-z\s-]", (text or "").lower()) + ["."]:
+        if w in EN_ONES or w in EN_TENS:
+            small, used = small + EN_ONES.get(w, EN_TENS.get(w)), True
+        elif used and w == "hundred":
+            small *= 100
+        elif used and w in EN_UNITS and len(w) > 2:
+            total, small = total + small * EN_UNITS[w], 0
+        elif used and w == "and":
+            continue
+        else:
+            if used:
+                values.add(float(total + small))
+            small, total, used = 0, 0, False
+    known = set()
+    for v in values:
+        for way in bangla_ways(v) if v >= 10 else []:
+            known |= {str(t) for t, _ in amounts(way)}  # whole amounts only: loose pieces would let wrong ones pass
+    return known
+
+
+def number_problems(brief_text, source_text, also=()):
     """Numbers in a brief that the outlets' text does not have, and amounts the brief spells out in words that the
     outlets do not use. (18 Dec 2026: "১ লাখ ৯৭ হাজার ৪৭২" in Desh TV became "এক লাখ সাতান্ন হাজার" in a brief.)"""
-    known = word_amount_totals(source_text)
+    known = word_amount_totals(source_text) | set(also)  # also: the amounts of English articles (english_numbers)
     for total, pieces in amounts(source_text):
         known |= pieces | {str(total)}
     bad = []

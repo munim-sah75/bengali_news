@@ -157,7 +157,7 @@ GEMINI_MODELS = [m for m in [
 SKIP_URL_PATTERNS = [
     "/opinion", "/op-ed", "/editorial", "/column", "/photo", "/gallery", "/video",
     "/horoscope", "/rashifal", "/lifestyle/recipe", "/podcast", "/live/", "/quiz",
-    "/advertorial", "/sponsored", "/feature/rashi",
+    "/advertorial", "/sponsored", "/feature/rashi", "/reflections/", "/long-read/",
 ]
 
 USER_AGENT = os.environ.get(
