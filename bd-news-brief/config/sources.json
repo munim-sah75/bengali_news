@@ -634,6 +634,24 @@
       "feeds": [],
       "note": "Added 18 Dec 2026. Mostly education news, plus general news. Found automatically: its sitemap index has a news sitemap per day (thedailycampus.com/sitemap/news/<date>) without headlines, so headlines come from the article pages.",
       "enabled": true
+    },
+    {
+      "id": "dailywaadaa",
+      "name": "ডেইলি ওয়াদা",
+      "homepage": "https://dailywaadaa.com",
+      "feeds": ["https://dailywaadaa.com/news_sitemap.xml"],
+      "lang": "en",
+      "note": "Added 31 Dec 2026. English newspaper: lang en lets its English headlines in, and the AI writes the brief in Bangla.",
+      "enabled": true
+    },
+    {
+      "id": "newage",
+      "name": "নিউ এজ",
+      "homepage": "https://www.newagebd.net",
+      "feeds": [],
+      "lang": "en",
+      "note": "Added 31 Dec 2026. English newspaper (see dailywaadaa). It showed a robot check (Cloudflare) to our tests, so it may stay silent; it is then asked only rarely.",
+      "enabled": true
     }
   ]
 }
