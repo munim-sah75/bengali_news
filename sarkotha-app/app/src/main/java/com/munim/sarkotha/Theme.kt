@@ -20,6 +20,7 @@ const val ACCENT_RED = 1
 const val ACCENT_BLUE = 2
 const val ACCENT_YELLOW = 3
 const val ACCENT_PURPLE = 4
+const val ACCENT_ROSE = 5  // 0.0.7
 
 /** The colour parts that change with the chosen colour. Backgrounds and text colours never change. */
 class AccentSet(
@@ -65,6 +66,11 @@ val ACCENTS = listOf(
         ACCENT_PURPLE, "বেগুনি", Color(0xFF6A3FA0),
         AccentSet(Color(0xFF6A3FA0), Color.White, Color(0xFFEFE6FA), Color(0xFF4E2A7F), Color(0xFFE4D7F6), Color(0xFF3D1F66)),
         AccentSet(Color(0xFFC3A4F0), Color(0xFF2E1250), Color(0xFF2A2235), Color(0xFFE6D8FB), Color(0xFF352A45), Color(0xFFEBDFFC)),
+    ),
+    Accent(
+        ACCENT_ROSE, "গোলাপি", Color(0xFFB3246B),
+        AccentSet(Color(0xFFB3246B), Color.White, Color(0xFFFBE4EE), Color(0xFF8A1B52), Color(0xFFF8D3E3), Color(0xFF6B1240)),
+        AccentSet(Color(0xFFF29AC0), Color(0xFF4A0A2B), Color(0xFF3A1F2C), Color(0xFFFFD2E4), Color(0xFF4A2637), Color(0xFFFFDCE9)),
     ),
 )
 

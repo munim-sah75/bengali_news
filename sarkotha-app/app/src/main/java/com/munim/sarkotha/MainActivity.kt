@@ -231,16 +231,31 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
     }
     val pagerState = rememberPagerState(pageCount = { stories.size + 1 }) // +1: the "that's all" page
 
-    LaunchedEffect(state.category, state.sort) {
-        pagerState.scrollToPage(0)
-    }
+    // ---- 0.0.7: leaving সব খবর for a category or আজকের খেলা keeps the reader's story; coming back returns to it
+    val listKey = state.category + "|" + state.sort
+    var shownKey by rememberSaveable { mutableStateOf(listKey) }    // the list that was last on screen
+    var leftId by rememberSaveable { mutableStateOf<String?>(null) }  // the story left in সব খবর, and its place
+    var leftPlace by rememberSaveable { mutableIntStateOf(0) }
+    var jumping by rememberSaveable { mutableStateOf(false) }         // the "which number?" box is open
+    var jumpReturn by remember { mutableStateOf<JumpReturn?>(null) } // after a jump: the way back, for 3 swipes
 
     // ---- start from the newest story; offer a button back to where the reader was
     val prefs = remember { context.getSharedPreferences("reading", Context.MODE_PRIVATE) }
+    var quakeClosed by remember { mutableStateOf(prefs.getLong("quake_closed", 0L)) } // closed with ×: not shown again
     val lastReadAtStart = remember { prefs.getString("last_read", null) } // from the previous visit
     var resumeId by rememberSaveable { mutableStateOf<String?>(null) }  // the story to go back to
     var handledTop by rememberSaveable { mutableIntStateOf(0) }         // so turning the phone does not jump
     var pendingTop by remember { mutableStateOf(false) }        // new stories may still arrive on top
+    LaunchedEffect(listKey) {
+        if (listKey == shownKey) return@LaunchedEffect
+        val back = state.category == ALL && shownKey.substringBefore("|") != ALL
+        shownKey = listKey
+        jumpReturn = null
+        pendingTop = false
+        if (state.category != KHELA) {
+            pagerState.scrollToPage(if (back) placeOf(stories.map { it.id }, leftId, leftPlace) else 0)
+        }
+    }
     val dragged by pagerState.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragged) {
         if (dragged) pendingTop = false // the reader is moving: never pull them back up
@@ -249,6 +264,7 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         if (state.topRequest <= handledTop) return@LaunchedEffect
         val firstTime = handledTop == 0
         handledTop = state.topRequest
+        jumpReturn = null
         val page = pagerState.currentPage
         val here = stories.getOrNull(page)?.id
         when {
@@ -268,8 +284,14 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
         val id = stories.getOrNull(pagerState.settledPage)?.id
         if (id != null && resumeId == null) prefs.edit().putString("last_read", id).apply()
     }
+    LaunchedEffect(pagerState.settledPage, stories) {
+        val id = stories.getOrNull(pagerState.settledPage)?.id ?: "end"
+        jumpReturn = jumpReturn?.on(id) // counts swipes; null after the third
+    }
     val resumeIndex = resumeId?.let { id -> stories.indexOfFirst { it.id == id } } ?: -1
 
+    // back from a category or আজকের খেলা goes to সব খবর; only from there does back close the app
+    BackHandler(enabled = state.category != ALL) { vm.selectCategory(ALL) }
     BackHandler(enabled = drawerState.isOpen && !showSettings) { scope.launch { drawerState.close() } }
 
     Box(Modifier.fillMaxSize()) {
@@ -285,7 +307,14 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                     selected = state.category,
                     sort = state.sort,
                     generatedAt = feed?.generatedAt ?: 0L,
-                    onCategory = { vm.selectCategory(it); scope.launch { drawerState.close() } },
+                    onCategory = {
+                        if (state.category == ALL && it != ALL) {
+                            leftPlace = pagerState.currentPage
+                            leftId = stories.getOrNull(leftPlace)?.id
+                        }
+                        vm.selectCategory(it)
+                        scope.launch { drawerState.close() }
+                    },
                     onSort = { mode ->
                         if (mode != state.sort) vm.setSort(mode)
                         scope.launch { drawerState.close() }
@@ -376,12 +405,26 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                 Spacer(Modifier.weight(1f))
                 if (stories.isNotEmpty()) {
                     val shown = minOf(pagerState.currentPage + 1, stories.size)
-                    Pill(bn(shown) + " / " + bn(stories.size))
+                    CounterPill(bn(shown) + " / " + bn(stories.size)) { jumping = true }
                     Spacer(Modifier.weight(1f))
                 }
                 RoundButton(Icons.Filled.Search, "খুঁজুন") { showSearch = true }
                 Spacer(Modifier.width(10.dp))
                 RoundButton(Icons.Filled.Refresh, "রিফ্রেশ", enabled = !state.refreshing) { vm.refresh() }
+            }
+            val now = System.currentTimeMillis()
+            val quake = if (state.category == KHELA) null else quakeToShow(state.quakes, quakeClosed, now)
+            if (quake != null) {
+                QuakeBanner(
+                    q = quake,
+                    stronger = strongerBefore(state.quakes, quake, now),
+                    now = now,
+                    onOpen = { if (quake.url.startsWith("https://")) openUrl(context, quake.url) },
+                    onClose = {
+                        quakeClosed = quake.time
+                        prefs.edit().putLong("quake_closed", quake.time).apply()
+                    },
+                )
             }
             val newVersion = state.newVersion
             if (newVersion != null) {
@@ -401,12 +444,39 @@ fun NewsScreen(vm: NewsViewModel = viewModel()) {
                     scope.launch { pagerState.scrollToPage(target) }
                 }
             }
+            val jumped = jumpReturn
+            val leftAt = if (jumped == null) -1 else stories.indexOfFirst { it.id == jumped.leftId }
+            if (leftAt >= 0) {
+                Banner("↩ " + bn(leftAt + 1) + " নম্বরে ফিরে যান", strong = true) {
+                    jumpReturn = null
+                    scope.launch { pagerState.scrollToPage(leftAt) }
+                }
+            }
             val error = state.error
             if (error != null) Banner(error, strong = false) {}
             if (state.refreshing && feed != null) Banner("নতুন খবর আনা হচ্ছে…", strong = false) {}
         }
     }
 
+    }
+
+    if (jumping && stories.isNotEmpty()) {
+        JumpDialog(
+            current = minOf(pagerState.currentPage + 1, stories.size),
+            count = stories.size,
+            onGo = { page ->
+                jumping = false
+                val from = stories[minOf(pagerState.currentPage, stories.size - 1)].id
+                val to = stories[page].id
+                if (from != to) {
+                    jumpReturn = JumpReturn(leftId = from, atId = to)
+                    resumeId = null
+                    pendingTop = false
+                    scope.launch { pagerState.scrollToPage(page) }
+                }
+            },
+            onClose = { jumping = false },
+        )
     }
 
     val update = state.newVersion

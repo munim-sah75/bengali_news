@@ -98,6 +98,26 @@ class NewsRepository(context: Context) {
         }
     }
 
+    /** Earthquakes of the last day in or near Bangladesh, newest first; null when the list cannot be read. */
+    suspend fun quakes(): List<Quake>? = withContext(Dispatchers.IO) {
+        try {
+            val conn = URL(QUAKE_URL).openConnection() as HttpURLConnection
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            try {
+                if (conn.responseCode != 200) {
+                    null
+                } else {
+                    parseQuakes(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     /** Sends feedback to the Google Form. True when it arrived. */
     suspend fun sendFeedback(message: String, contact: String, appInfo: String): Boolean = withContext(Dispatchers.IO) {
         try {

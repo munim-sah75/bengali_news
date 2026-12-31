@@ -22,6 +22,7 @@ data class UiState(
     val accent: Int = ACCENT_GREEN,
     val past: List<Story>? = null,   // briefs of the last days, for search (null until loaded)
     val pastLoading: Boolean = false,
+    val quakes: List<Quake> = emptyList(), // recent earthquakes in or near Bangladesh, newest first (0.0.7)
 )
 
 /** Coming back to the app after this long counts as a new visit: fresh news, from the top. */
@@ -44,6 +45,7 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var hiddenAt = 0L
+    private var quakesCheckedAt = 0L
     private val settings = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
 
     init {
@@ -66,6 +68,18 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
             checkForUpdate()
         }
         hiddenAt = 0L
+        checkQuakes() // every time the app is opened: after a shake people look at once
+    }
+
+    /** Asks for recent earthquakes, at most once in 30 seconds. Without internet nothing changes and nothing is shown. */
+    private fun checkQuakes() {
+        val now = System.currentTimeMillis()
+        if (now - quakesCheckedAt in 0 until 30_000L) return
+        quakesCheckedAt = now
+        viewModelScope.launch {
+            val quakes = repo.quakes() ?: return@launch
+            _state.update { it.copy(quakes = quakes) }
+        }
     }
 
     private fun checkForUpdate() {
@@ -78,6 +92,7 @@ class NewsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refresh() {
+        checkQuakes()
         if (_state.value.refreshing) return
         _state.update { it.copy(refreshing = true, error = null, topRequest = it.topRequest + 1) }
         viewModelScope.launch {
