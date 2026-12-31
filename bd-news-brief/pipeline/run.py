@@ -223,6 +223,24 @@ def fix_times(items, src, state, info, now):
               "(see clock_fix_hours in sources.json)")
 
 
+QUICK_RETRY_HOURS = 1.2  # a site that worked recently gets quick tries while it has been quiet for less than this
+REFUSED_RE = re.compile(r"HTTP (?:401|403|429)\b")
+
+
+def next_try(info, now):
+    """When to look at a silent site again. GitHub gives every run another machine, and on some of them এটিএন নিউজ,
+    যায়যায়দিন and আজকের খবর answer without news (3 times on 30-31 Dec 2026), while the next run usually works. So a site
+    that worked in the last 3 days gets 3 quick tries, one per run, then every 2 hours as before. A site that openly
+    refuses us (HTTP 401, 403, 429) gets no quick tries. To undo: set QUICK_RETRY_HOURS to 0."""
+    down_h = (now - parse_iso(info["down_since"])).total_seconds() / 3600
+    last_ok = parse_iso(info.get("last_ok"))
+    if last_ok and (now - last_ok).total_seconds() < 72 * 3600:
+        refused = any(REFUSED_RE.search(n) for n in info.get("notes", []))
+        return now + timedelta(hours=0.5 if down_h < QUICK_RETRY_HOURS and not refused else 2)
+    # never worked, or not for 3 days: after 6 h on the first day, then daily, then every 3 days
+    return now + timedelta(hours=6 if down_h < 24 else 24 if down_h < 72 else 72)
+
+
 def collect(sources, state, now, report):
     first_run = not state["articles"]
     window = config.FIRST_RUN_HOURS if first_run else config.WINDOW_HOURS
@@ -233,7 +251,8 @@ def collect(sources, state, now, report):
     def work(src):
         info = dict(state["feeds"].get(src["id"], {}))
         nxt = parse_iso(info.get("next_check"))
-        if nxt and now < nxt:
+        # 5 minutes early is fine: a run that started seconds before the planned time used to skip the site
+        if nxt and now < nxt - timedelta(minutes=5):
             return src, info, [], ["(paused)"]  # not answering lately: checked again at next_check
         urls = src.get("feeds") or info.get("urls") or []
         checked = parse_iso(info.get("checked_at"))
@@ -243,7 +262,9 @@ def collect(sources, state, now, report):
         # lists work is searched again only once a week (was daily until 14 Dec 2026: up to 4 sites in one run).
         # Lists that stop giving news are still searched again after 3 empty runs; sites with none every 6 hours.
         stale = (age > 7 * 86400 or (not urls and age > 6 * 3600)
-                 or (urls and info.get("empty_runs", 0) >= 3))
+                 or (urls and info.get("empty_runs", 0) >= 3
+                      # not during the quick tries: a full search costs the silent site 13-30 visits
+                      and (now - (parse_iso(info.get("down_since")) or now)).total_seconds() >= 6 * 3600))
         notes = []
         if not src.get("feeds") and stale:
             urls, notes = feeds.discover(src)
@@ -311,14 +332,7 @@ def collect(sources, state, now, report):
             for k in ("down_since", "next_check"):
                 info.pop(k, None)
         else:
-            # not working: check again after 6 h on the first day, then daily, then every 3 days
-            info.setdefault("down_since", iso(now))
-            down_h = (now - parse_iso(info["down_since"])).total_seconds() / 3600
-            wait = 6 if down_h < 24 else 24 if down_h < 72 else 72
-            last_ok = parse_iso(info.get("last_ok"))
-            if last_ok and (now - last_ok).total_seconds() < 72 * 3600:
-                wait = 2  # worked in the last 3 days: probably a short block or outage, so look again soon
-            info["next_check"] = iso(now + timedelta(hours=wait))
+            info.setdefault("down_since", iso(now))  # not working; next_try below decides when to look again
         if notes:
             info["notes"] = notes
         elif not keep and urls:
@@ -328,6 +342,8 @@ def collect(sources, state, now, report):
                              for u, s in zip(urls, st)]
         elif keep:
             info.pop("notes", None)
+        if not answered:
+            info["next_check"] = iso(next_try(info, now))
         return src, info, keep, notes
 
     def safe_work(src):
@@ -441,7 +457,9 @@ def check_dates(items, state, now, cutoff, limit=30, stats=None, local_dates=Fal
     which made every fresh story look 6 hours in the future, so it was dropped. Such times are read as Bangladesh time."""
     seen = state.setdefault("seen", {})
     if items and net.is_slow(items[0]["url"]):
-        limit = min(limit, 3)  # the site asks for a long pause between visits: the rest wait for later runs
+        # the site asks for a long pause between visits: the rest wait for later runs (a few more when only an earlier
+        # run was asked for the pause: we still keep the pause, but the site's news should not fall far behind)
+        limit = min(limit, 3 if net.asked_now(urllib.parse.urlsplit(items[0]["url"]).netloc) >= 5 else 6)
     out, checked = [], 0
     for it in items:
         if it["dated"] or it["url"] in state["articles"]:
@@ -2231,6 +2249,8 @@ def main():
         sec = int((now_utc() - t0).total_seconds())
         return f"[{sec // 60}m{sec % 60:02d}s]"
 
+    today = now.timestamp() / 86400
+    net.load_gaps(state.get("gaps"), today)
     print("1) Collecting")
     prune(state, now)
     same_links(state)
@@ -2265,6 +2285,7 @@ def main():
             state.setdefault("helpers_failed", {}).pop(h.label, None)  # it works again
         elif h.calls and h.exhausted and not getattr(h, "resting", False):
             state.setdefault("helpers_failed", {})[h.label] = iso(now)  # tried and failed: rest for a while
+    state["gaps"] = net.save_gaps(state.get("gaps"), today)
     out = build_output(state, sources_by_id, now)
 
     os.makedirs(args.out, exist_ok=True)

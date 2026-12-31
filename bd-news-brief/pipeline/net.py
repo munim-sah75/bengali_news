@@ -217,6 +217,41 @@ CRAWL_DELAY_CAP = 10.0  # seconds; a site asking for more still gets 10 s betwee
 FREE_VISITS = 4  # robots.txt + news lists: a site's first visits in a run are not spaced out
 
 
+GAP_DAYS = 7  # a pause a site asked for is kept this long after we last saw it
+_kept_gaps = {}  # site -> the pause it asked for in an earlier run (from the saved state)
+
+
+def load_gaps(saved, today):
+    """Pauses that sites asked for in earlier runs. Until 31 Dec 2026 a run that could not read a site's robots.txt, or
+    was shown a version without the pause, visited it at full speed (খবরের কাগজ: 32 visits in 35 seconds)."""
+    _kept_gaps.clear()
+    for host, row in (saved or {}).items():
+        if (today - row["seen"]) <= GAP_DAYS:
+            _kept_gaps[host] = float(row["s"])
+
+
+def save_gaps(saved, today):
+    """The same list with this run's robots.txt files added; pauses not seen for GAP_DAYS are forgotten."""
+    out = {h: r for h, r in (saved or {}).items() if (today - r["seen"]) <= GAP_DAYS}
+    with _guard:
+        hosts = [urllib.parse.urlsplit(root).netloc for root in _robots]
+    for h in hosts:
+        asked = asked_now(h)
+        if asked > 0:
+            out[h] = {"s": asked, "seen": today}
+    return out
+
+
+def asked_now(host):
+    """The pause in the robots.txt read in THIS run (seconds, 0 if none)."""
+    with _guard:
+        rp = _robots.get(f"https://{host}") or _robots.get(f"http://{host}")
+    try:
+        return float(rp.crawl_delay(config.ROBOTS_AGENT) or 0) if rp else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def gap(host):
     """Seconds to wait between two visits to one site: our usual 0.8 s; after the first few visits in a run, the
     site's own "Crawl-delay" from its robots.txt when it asks for more (many ask for 10 s), up to 10 s.
@@ -226,22 +261,12 @@ def gap(host):
     with _guard:
         if _visits.get(host, 0) < FREE_VISITS:
             return MIN_INTERVAL
-        rp = _robots.get(f"https://{host}") or _robots.get(f"http://{host}")
-    try:
-        asked = float(rp.crawl_delay(config.ROBOTS_AGENT) or 0) if rp else 0.0
-    except (TypeError, ValueError):
-        asked = 0.0
-    return max(MIN_INTERVAL, min(asked, CRAWL_DELAY_CAP))
+    return max(MIN_INTERVAL, min(crawl_delay(host), CRAWL_DELAY_CAP))
 
 
 def crawl_delay(host):
-    """The pause a site asks for in its robots.txt (seconds, 0 if none or robots.txt not read yet)."""
-    with _guard:
-        rp = _robots.get(f"https://{host}") or _robots.get(f"http://{host}")
-    try:
-        return float(rp.crawl_delay(config.ROBOTS_AGENT) or 0) if rp else 0.0
-    except (TypeError, ValueError):
-        return 0.0
+    """The pause a site asks for in its robots.txt, now or in the last GAP_DAYS days (seconds, 0 if none)."""
+    return asked_now(host) or _kept_gaps.get(host, 0.0)
 
 
 def is_slow(url):
