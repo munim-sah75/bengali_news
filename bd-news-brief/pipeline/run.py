@@ -907,12 +907,129 @@ Each STORY has excerpts from one to three news portals reporting the same event.
 - English excerpts: some portals write in English. The brief is always in Bangla: translate the meaning in natural
   newspaper Bangla, not word by word. Write names of people, places, parties and offices the way Bangla newspapers do.
   Numbers written in English words become digits ("fourteen" → ১৪). crore = কোটি, lakh = লাখ, thousand = হাজার;
-  keep million and billion as মিলিয়ন and বিলিয়ন ("2.5 billion" → ২.৫ বিলিয়ন).
+  keep million and billion as মিলিয়ন and বিলিয়ন ("2.5 billion" → ২.৫ বিলিয়ন); "15 and a half years" → সাড়ে ১৫ বছর.
+  Leave no English word in Latin letters: write names in Bangla letters (Kutubpur Union → কুতুবপুর ইউনিয়ন) and give
+  offices and commissions their Bangla name. Dates: the publish date is NOT the date of the event. Use the date or
+  weekday the text gives for the event ("December 28", "on Friday"); if it gives none, write no date. In an interview
+  or a feature the events told are usually older: say so ("এক সাক্ষাৎকারে ... বলেছেন"), never as if they happened now.
 - category: one of {cats}
 - skip: true only if this is not real news (advertisement, opinion column, horoscope, quiz, photo gallery), or if
   the excerpts give no actual news at all (only a headline, a section or topic page, a list of links). Never write
   about the excerpt itself ("no details were reported") and never tell readers to visit a website; skip instead.
 Write everything in Bangla script (names of foreign people and places may stay as commonly written in Bangla news)."""
+
+
+BN_DAYS = ["সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার", "শনিবার", "রোববার"]
+EN_DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+BN_MONTHS = ["জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর"]
+EN_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+TO_BN, TO_EN = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"), str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_Y = "(?:\u09df|\u09af\u09bc)"  # the letter য় is stored in two ways
+_MONTHS_RE = "|".join(re.sub("\u09df|\u09af\u09bc", lambda m: _Y, m) for m in BN_MONTHS)
+# not before a letter: "মে" is also the start of other words
+DATE_RE = re.compile(r"([০-৯]{1,2})(\s*)(" + _MONTHS_RE + r")(?![\u0980-\u09E5])(?:(\s*,?\s*)([০-৯]{4}))?")
+DAY_DATE_RE = re.compile(r"(রবিবার|" + "|".join(BN_DAYS) + r")(\s*[,(]*\s*)" + DATE_RE.pattern)
+
+
+def month_number(name):
+    name = name.replace("\u09af\u09bc", "\u09df")
+    return next(i for i, m in enumerate(BN_MONTHS, 1) if m.replace("\u09af\u09bc", "\u09df") == name)
+
+
+def near_date(day, month, now):
+    """That day and month in the year that puts it nearest to today (31 December is last year on 1 January)."""
+    today, best = (now + timedelta(hours=6)).date(), None
+    for y in (today.year - 1, today.year, today.year + 1):
+        try:
+            d = today.replace(year=y, month=month, day=day)
+        except ValueError:
+            continue
+        if best is None or abs((d - today).days) < abs((best - today).days):
+            best = d
+    return best
+
+
+def fix_dates(text, source_text, now):
+    """Repair a weekday and date that cannot belong together. On 1 Jan 2027, 62 of 2,222 such dates in the app were
+    wrong, e.g. "বৃহস্পতিবার ৩১ ডিসেম্বর ২০২৭" (2026). source_text None: only wrong years are repaired.
+    Returns (text, how many were repaired)."""
+    fixed = 0
+    low = (source_text or "").lower()
+
+    def repair(m):
+        nonlocal fixed
+        day_name, gap, d, sp, mon, comma, year = m.groups()
+        said = 6 if day_name == "রবিবার" else BN_DAYS.index(day_name)
+        month = month_number(mon)
+        near = near_date(int(d.translate(TO_EN)), month, now)
+        if near is None:
+            return m.group(0)
+        stated = near
+        if year:
+            try:
+                stated = near.replace(year=int(year.translate(TO_EN)))
+            except ValueError:
+                pass
+        if stated.weekday() == said:
+            return m.group(0)
+        if abs((near - (now + timedelta(hours=6)).date()).days) > 60:
+            return m.group(0)  # far from today: leave it
+        tail = lambda x: f"{comma}{str(x.year).translate(TO_BN)}" if year else ""
+        if near.weekday() == said:  # only the year was wrong
+            fixed += 1
+            return f"{day_name}{gap}{d}{sp}{mon}{tail(near)}"
+        if source_text is None:
+            return m.group(0)  # a brief written earlier: its articles are not at hand to decide
+        fixed += 1
+        # weekday or date? Trust the one the outlets wrote; if that does not decide, the date
+        has_day = day_name in source_text or EN_DAYS[said] in low or (said == 6 and "রবিবার" in source_text)
+        has_date = near.timetuple()[1:3] in dates_in(source_text)
+        right = near.weekday()  # the weekday of the stated date: if the outlets name it too, the date stands
+        has_right = BN_DAYS[right] in source_text or EN_DAYS[right] in low
+        if has_day and not has_date and not has_right:
+            other = next(near + timedelta(days=k) for k in (1, -1, 2, -2, 3, -3) if (near + timedelta(days=k)).weekday() == said)
+            if other.month == month:
+                return f"{day_name}{gap}{str(other.day).translate(TO_BN)}{sp}{mon}{tail(other)}"
+        return f"{BN_DAYS[near.weekday()]}{gap}{d}{sp}{mon}{tail(near)}"
+
+    text = re.sub(r"(?<=[০-৯])[0-9]+|[0-9]+(?=[০-৯])", lambda m: m.group(0).translate(TO_BN), text)  # ১৫0 -> ১৫০
+    return DAY_DATE_RE.sub(repair, text), fixed
+
+
+def dates_in(text):
+    """Every (month, day) written in a text, in Bangla or English ("28 December", "Dec 28", "January 8-10")."""
+    out = {(month_number(m.group(3)), int(m.group(1).translate(TO_EN))) for m in DATE_RE.finditer(text)}
+    mon = r"\b(" + "|".join(EN_MONTHS) + r")[a-z]*\.?"
+    two = r"(\d{1,2})(?:st|nd|rd|th)?(?:\s*(?:-|–|—|to|and|&)\s*(\d{1,2})(?:st|nd|rd|th)?)?"
+    low = text.lower()
+    for m in re.finditer(mon + r"\s+" + two + r"(?!\d)", low):
+        out |= {(EN_MONTHS.index(m.group(1)) + 1, int(x)) for x in m.groups()[1:] if x}
+    for m in re.finditer(r"(?<!\d)" + two + r"\s+(?:of\s+)?" + mon, low):
+        out |= {(EN_MONTHS.index(m.group(3)) + 1, int(x)) for x in m.groups()[:2] if x}
+    return out
+
+
+SAME_DAY_RE = re.compile(r"\b(?:today|yesterday|tomorrow|tonight|last night|this (?:morning|afternoon|evening)|new year'?s day)\b", re.I)
+
+
+def english_slips(brief, english_text, published, only_english):
+    """What went wrong in a brief made from English articles (found in the first 20, 1 Jan 2027): names left in Latin
+    letters ("Kutubpur Union"), and the publish date given as the date of an older event (the Kalna Bridge clash of
+    28 December, told in an interview on 1 January). The date check needs every source to be English."""
+    wrong = list(dict.fromkeys(w for w in re.findall(r"[A-Za-z][A-Za-z'’]{2,}", brief) if not w.isupper()))
+    if only_english:
+        text = english_text.replace("’", "'")
+        known, low = dates_in(text), text.lower()
+        pub = (parse_iso(published) + timedelta(hours=6)).date()
+        for m in DATE_RE.finditer(brief):
+            d = near_date(int(m.group(1).translate(TO_EN)), month_number(m.group(3)), parse_iso(published))
+            if d is None or (d.month, d.day) in known:
+                continue
+            away = abs((d - pub).days)
+            if away <= 6 and EN_DAYS[d.weekday()] in low or away <= 1 and SAME_DAY_RE.search(text):
+                continue
+            wrong.append(m.group(0))
+    return wrong
 
 
 def build_excerpts(state, cid, sources_by_id):
@@ -1007,6 +1124,23 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     if m:
         print(f"  {m} briefs with amounts written in words: written again by the AI")
 
+    # 1 Jan 2027: wrong years in briefs already shown ("৩১ ডিসেম্বর ২০২৭") are repaired on the spot, and the briefs
+    # made only from English articles before the date and name check existed are written again once
+    years = redo = 0
+    for c in clusters.values():
+        b = c.get("brief")
+        if not b:
+            continue
+        for k in ("headline", "summary"):
+            b[k], n = fix_dates(b.get(k, ""), None, now)
+            years += n
+        if "english_checked" not in c and not any(has_bangla(arts[u]["title"]) for u in c["articles"]):
+            c["english_checked"] = True
+            if age_h(c) <= 36:
+                c["english_redo"], redo = True, redo + 1
+    if years or redo:
+        print(f"  {years} wrong years repaired in shown briefs; {redo} briefs from English articles written again once")
+
     def eligible(c):
         imp = c.get("importance")
         if imp is not None and imp < 7 and age_h(c) > config.FRESH_HOURS and not c.get("brief"):
@@ -1015,7 +1149,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
         old = c.get("brief") and (brief_outdated(c["brief"]) or (
             c["brief"].get("by") in BACKUP_TAGS and (imp or 0) >= config.GROQ_REWRITE_IMPORTANCE) or (
             # a brief already shown whose headline matches no outlet headline: written again with feedback
-            c.get("off_topic_try") == 1 or c.get("number_try") == 1 or c.get("number_redo") or (
+            c.get("off_topic_try") == 1 or c.get("number_try") == 1 or c.get("number_redo")
+            or c.get("english_try") or c.get("english_redo") or (
                 not c.get("off_topic_once") and not c.get("off_topic_try")
                 and off_topic(c["brief"].get("headline", ""), [arts[u]["title"] for u in c["articles"]]))))
         if imp is None or (c.get("brief") and not old) or c.get("brief_failed", 0) >= 2:
@@ -1070,7 +1205,8 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     system = BRIEF_SYSTEM.format(cats=", ".join(config.CATEGORY_IDS), today=bd_time(now).rsplit(",", 1)[0])
 
     done = off_topic_n = fallback_n = kept_n = text_ok_n = number_n = number_dropped = meta_n = 0
-    number_eg = []
+    dates_fixed = english_n = 0
+    number_eg, english_eg = [], []
     off_topic_eg, fallback_eg = [], []
     by_helper = {}
     pos, announced = 0, False
@@ -1123,6 +1259,10 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
             if clusters[cid].get("number_try") == 1 or clusters[cid].get("number_redo"):
                 note += ("NOTE: your earlier brief for this story had numbers that are not in the excerpts. Copy every "
                          "number exactly as the excerpt writes it, in digits; never write numbers in words.\n")
+            if clusters[cid].get("english_try"):
+                note += ("NOTE: your earlier brief had English words in Latin letters or dates the text does not give for "
+                         f"the event: {', '.join(clusters[cid]['english_try'])}. Write every name in Bangla letters, and a "
+                         "date only if the text gives it for that event.\n")
             blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n{note}" + "\n---\n".join(parts))
         if not blocks:
             continue
@@ -1162,9 +1302,27 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                     continue
             source_text = " ".join(arts[u]["title"] + " " + ((pages.get(u) or {}).get("text") or "") + " "
                                    + ((pages.get(u) or {}).get("description") or "") for u in picks[cid])
+            headline, n1 = fix_dates(headline, source_text, now)
+            summary, n2 = fix_dates(summary, source_text, now)
+            dates_fixed += n1 + n2
             in_english = " ".join(arts[u]["title"] + " " + ((pages.get(u) or {}).get("text") or "") + " "
                                   + ((pages.get(u) or {}).get("description") or "")
                                   for u in picks[cid] if not has_bangla(arts[u]["title"]))
+            wrong = english_slips(headline + " " + summary, in_english, arts[picks[cid][0]]["published"],
+                                  only_english=not any(has_bangla(arts[u]["title"]) for u in picks[cid])) if in_english else []
+            if wrong and not (c.get("english_try") and len(wrong) == 1 and wrong[0].isascii()):
+                # 1st time: written again next run, told what was wrong; 2nd time: not shown (one brand name may stay)
+                english_n += 1
+                if len(english_eg) < 2:
+                    english_eg.append(f"{headline[:45]} | {', '.join(wrong[:3])}")
+                if c.get("english_try"):
+                    c["brief_failed"] = max(c.get("brief_failed", 0), 2)
+                    c.pop("brief", None)
+                c["english_try"] = wrong[:4]
+                c.pop("english_redo", None)
+                continue
+            c.pop("english_try", None)
+            c.pop("english_redo", None)
             also = english_numbers(in_english)
             bad = number_problems(headline + " " + summary, source_text, also)
             # small numbers (up to 99) on the 2nd try are let through: an outlet may write them in words
@@ -1221,7 +1379,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 c.pop("off_topic_prev", None)
             if r.get("category") in CAT_NAMES:
                 c["category"] = r["category"]
-            c["numbers_checked"] = True
+            c["numbers_checked"] = c["english_checked"] = True
             c["brief"] = {"headline": headline[:120], "summary": summary, "v": BRIEF_VERSION,
                           "by": r_["tag"]}
             if client is not ai:
@@ -1246,6 +1404,11 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
               + "".join(f"\n    e.g. {eg}" for eg in fallback_eg))
     if meta_n:
         print(f"  {meta_n} stories had no actual news (the AI wrote about the page itself): not shown")
+    if dates_fixed:
+        print(f"  {dates_fixed} weekday-and-date mismatches repaired in new briefs")
+    if english_n:
+        print(f"  {english_n} briefs from English articles had English words or a date the article does not give: "
+              "written again next run (not shown after the 2nd time)" + "".join(f"\n    e.g. {eg}" for eg in english_eg))
     if number_n:
         print(f"  {number_n} briefs had numbers that are not in the outlets' text"
               + (f" ({number_dropped} for the 2nd time: not shown)" if number_dropped else "")
