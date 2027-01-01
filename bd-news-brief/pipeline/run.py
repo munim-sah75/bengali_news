@@ -14,6 +14,7 @@ import html
 import io
 import json
 import math
+import unicodedata
 import urllib.parse
 import os
 import re
@@ -992,6 +993,7 @@ def fix_dates(text, source_text, now):
                 return f"{day_name}{gap}{str(other.day).translate(TO_BN)}{sp}{mon}{tail(other)}"
         return f"{BN_DAYS[near.weekday()]}{gap}{d}{sp}{mon}{tail(near)}"
 
+    text = re.sub("(?<=[\u0995-\u09b9\u09dc-\u09df]) (?=[\u09be-\u09cc])", "", text)  # "কেন ায়" -> "কেনায়"
     text = re.sub(r"(?<=[০-৯])[0-9]+|[0-9]+(?=[০-৯])", lambda m: m.group(0).translate(TO_BN), text)  # ১৫0 -> ১৫০
     return DAY_DATE_RE.sub(repair, text), fixed
 
@@ -1030,6 +1032,12 @@ def english_slips(brief, english_text, published, only_english):
                 continue
             wrong.append(m.group(0))
     return wrong
+
+
+def broken_words(text):
+    """Words no one can read: two vowel signs on one letter ("মুিজ্জু", "কলকাতাে"). 3 of 3,527 briefs, 1 Jan 2027."""
+    sign = "[\u09be-\u09c4\u09c7\u09c8\u09cb\u09cc]"
+    return list(dict.fromkeys(re.findall(rf"[^\s।,]*{sign}{sign}[^\s।,]*", unicodedata.normalize("NFC", text))))
 
 
 def build_excerpts(state, cid, sources_by_id):
@@ -1260,9 +1268,9 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                 note += ("NOTE: your earlier brief for this story had numbers that are not in the excerpts. Copy every "
                          "number exactly as the excerpt writes it, in digits; never write numbers in words.\n")
             if clusters[cid].get("english_try"):
-                note += ("NOTE: your earlier brief had English words in Latin letters or dates the text does not give for "
-                         f"the event: {', '.join(clusters[cid]['english_try'])}. Write every name in Bangla letters, and a "
-                         "date only if the text gives it for that event.\n")
+                note += ("NOTE: your earlier brief had English words in Latin letters, dates the text does not give for "
+                         f"the event, or misspelled words: {', '.join(clusters[cid]['english_try'])}. Write every name in "
+                         "correct Bangla letters, and a date only if the text gives it for that event.\n")
             blocks.append(f"### STORY {sid}\nCategory guess: {clusters[cid].get('category')}\n{note}" + "\n---\n".join(parts))
         if not blocks:
             continue
@@ -1310,8 +1318,11 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
                                   for u in picks[cid] if not has_bangla(arts[u]["title"]))
             wrong = english_slips(headline + " " + summary, in_english, arts[picks[cid][0]]["published"],
                                   only_english=not any(has_bangla(arts[u]["title"]) for u in picks[cid])) if in_english else []
-            if wrong and not (c.get("english_try") and len(wrong) == 1 and wrong[0].isascii()):
-                # 1st time: written again next run, told what was wrong; 2nd time: not shown (one brand name may stay)
+            broken = broken_words(headline + " " + summary)
+            # 2nd time: one brand name in Latin letters may stay, and a typo alone never keeps news out
+            if (wrong or broken) and not (c.get("english_try") and (not wrong or (len(wrong) == 1 and wrong[0].isascii()))):
+                wrong += broken
+                # 1st time: written again next run, told what was wrong; 2nd time: not shown
                 english_n += 1
                 if len(english_eg) < 2:
                     english_eg.append(f"{headline[:45]} | {', '.join(wrong[:3])}")
@@ -1407,7 +1418,7 @@ def write_briefs(state, ai, sources_by_id, now, backup=None):
     if dates_fixed:
         print(f"  {dates_fixed} weekday-and-date mismatches repaired in new briefs")
     if english_n:
-        print(f"  {english_n} briefs from English articles had English words or a date the article does not give: "
+        print(f"  {english_n} briefs had English words, a date the article does not give, or a broken word: "
               "written again next run (not shown after the 2nd time)" + "".join(f"\n    e.g. {eg}" for eg in english_eg))
     if number_n:
         print(f"  {number_n} briefs had numbers that are not in the outlets' text"
@@ -2407,6 +2418,22 @@ def update_past(state, out, now):
     cutoff = now - timedelta(days=PAST_DAYS)
     for k in [k for k, v in past.items() if parse_iso(v["published_at"]) < cutoff]:
         del past[k]
+    # 1 Jan 2027: a brief corrected after its story left the feed kept its old text in search (the Kalna Bridge clash
+    # of 28 December stayed there as news of 1 January). Corrected briefs now replace it, rejected ones are taken out.
+    changed = gone = 0
+    for k, v in list(past.items()):
+        c = state["clusters"].get(k)
+        b = (c or {}).get("brief")
+        if b and (b["headline"], b["summary"]) != (v["headline"], v["summary"]):
+            v["headline"], v["summary"], changed = b["headline"], b["summary"], changed + 1
+        elif c and not b and c.get("brief_failed", 0) >= 2:
+            del past[k]
+            gone += 1
+            continue
+        for f in ("headline", "summary"):
+            v[f] = fix_dates(v[f], None, now)[0]
+    if changed or gone:
+        print(f"  search history: {changed} briefs replaced by their corrected text, {gone} rejected ones taken out")
     stories = sorted(past.values(), key=lambda v: v["published_at"], reverse=True)
     return {"version": 1, "generated_at": iso(now), "days": PAST_DAYS, "count": len(stories), "stories": stories}
 
